@@ -30,6 +30,7 @@ func NewServer(addr string, svc *Service, onShutdown func()) *Server {
 	mux.HandleFunc("/api/logs", s.handleLogs)
 	mux.HandleFunc("/api/connect", s.handleConnect)
 	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
+	mux.HandleFunc("/api/settings", s.handleSettings)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/shutdown", s.handleShutdown)
 
@@ -158,6 +159,25 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.svc.Disconnect()
+	writeJSON(w, http.StatusOK, s.svc.Status())
+}
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var payload struct {
+		AutoReconnect *bool `json:"auto_reconnect"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON settings body"})
+		return
+	}
+	if payload.AutoReconnect != nil {
+		writeJSON(w, http.StatusOK, s.svc.SetAutoReconnect(*payload.AutoReconnect))
+		return
+	}
 	writeJSON(w, http.StatusOK, s.svc.Status())
 }
 

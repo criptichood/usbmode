@@ -61,6 +61,16 @@ func ConfigureTUN(cfg Config) (*RouteHandle, error) {
 		return nil, fmt.Errorf("add 128.0.0.0/1 route: %w", err)
 	}
 
+	// 2b. Prevent IPv6 leaks over Wi-Fi while TUN is active (best-effort; kernel auto-cleans on utun close).
+	ipv6Guarded := false
+	if err := runCmd("route", "-n", "add", "-inet6", "::/1", "-interface", iface); err == nil {
+		if err2 := runCmd("route", "-n", "add", "-inet6", "8000::/1", "-interface", iface); err2 == nil {
+			ipv6Guarded = true
+		} else {
+			_ = runCmd("route", "-n", "delete", "-inet6", "::/1", "-interface", iface)
+		}
+	}
+
 	// 3. Ensure default route + macOS SystemConfiguration reachability & DNS (works with Wi-Fi ON or OFF).
 	var stateMu sync.Mutex
 	addedDefault := false
@@ -128,6 +138,10 @@ func ConfigureTUN(cfg Config) (*RouteHandle, error) {
 			}
 			if addedDefault {
 				_ = runCmd("route", "-n", "delete", "-net", "default", "-interface", iface)
+			}
+			if ipv6Guarded {
+				_ = runCmd("route", "-n", "delete", "-inet6", "::/1", "-interface", iface)
+				_ = runCmd("route", "-n", "delete", "-inet6", "8000::/1", "-interface", iface)
 			}
 			_ = runCmd("route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", iface)
 			_ = runCmd("route", "-n", "delete", "-net", "128.0.0.0/1", "-interface", iface)

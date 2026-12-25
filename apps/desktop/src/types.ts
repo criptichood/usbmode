@@ -47,6 +47,7 @@ export interface StatusSnapshot {
   os: string;
   arch: string;
   elevated: boolean;
+  auto_reconnect: boolean;
   state: ConnectionState;
   mode: TunnelMode;
   device?: AndroidDevice;

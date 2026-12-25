@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	DaemonVersion   = "0.2.0-phase2"
-	maxHistoryPts   = 60
-	maxLogEntries   = 200
+	DaemonVersion = protocol.Version
+	maxHistoryPts = 60
+	maxLogEntries = 200
 )
 
 // ConnectionState represents the current lifecycle state of the USBMode tunnel.
@@ -53,10 +53,11 @@ type LogEntry struct {
 type StatusSnapshot struct {
 	Version      string           `json:"version"`
 	PID          int              `json:"pid"`
-	OS           string           `json:"os"`
-	Arch         string           `json:"arch"`
-	Elevated     bool             `json:"elevated"`
-	State        ConnectionState  `json:"state"`
+	OS            string           `json:"os"`
+	Arch          string           `json:"arch"`
+	Elevated      bool             `json:"elevated"`
+	AutoReconnect bool             `json:"auto_reconnect"`
+	State         ConnectionState  `json:"state"`
 	Mode         tunnel.Mode      `json:"mode"`
 	Device       *adb.Device      `json:"device,omitempty"`
 	TUNInterface string           `json:"tun_interface,omitempty"`
@@ -82,10 +83,13 @@ type ConnectRequest struct {
 type Service struct {
 	adbPath string
 
-	mu          sync.RWMutex
-	state       ConnectionState
-	mode        tunnel.Mode
-	engine      *tunnel.Engine
+	mu             sync.RWMutex
+	state          ConnectionState
+	mode           tunnel.Mode
+	autoReconnect  bool
+	wantReconnect  bool
+	lastConnectReq ConnectRequest
+	engine         *tunnel.Engine
 	connectedAt time.Time
 	lastError   string
 	lastMetrics metrics.Snapshot
@@ -104,10 +108,11 @@ type Service struct {
 // NewService creates a new USBMode daemon controller and starts background device/telemetry loops.
 func NewService(adbPath string) *Service {
 	s := &Service{
-		adbPath:     adbPath,
-		state:       StateDisconnected,
-		mode:        tunnel.ModeTUN,
-		history:     make([]SpeedPoint, 0, maxHistoryPts),
+		adbPath:       adbPath,
+		state:         StateDisconnected,
+		mode:          tunnel.ModeTUN,
+		autoReconnect: true,
+		history:       make([]SpeedPoint, 0, maxHistoryPts),
 		devices:     []adb.Device{},
 		logs:        make([]LogEntry, 0, maxLogEntries),
 		subscribers: make(map[chan StatusSnapshot]struct{}),
@@ -161,6 +166,8 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 	}
 	s.state = StateConnecting
 	s.mode = req.Mode
+	s.lastConnectReq = req
+	s.wantReconnect = false
 	s.lastError = ""
 	s.history = s.history[:0]
 	s.mu.Unlock()
@@ -219,10 +226,17 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 			s.connectedAt = time.Time{}
 			if !wasDisconnecting {
 				s.lastError = "USB device disconnected or agent stopped"
+				if s.autoReconnect {
+					s.wantReconnect = true
+				}
 			}
 			s.mu.Unlock()
 			if !wasDisconnecting {
-				s.addLog("warn", "Tunnel closed unexpectedly (USB unplugged or phone agent exited)")
+				if s.AutoReconnectEnabled() {
+					s.addLog("warn", "Tunnel closed unexpectedly — waiting for USB device to reconnect automatically")
+				} else {
+					s.addLog("warn", "Tunnel closed unexpectedly (USB unplugged or phone agent exited)")
+				}
 			}
 			s.broadcast()
 			s.refreshDevices()
@@ -237,6 +251,7 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 // Disconnect cleanly tears down the active tunnel and restores OS routes/DNS.
 func (s *Service) Disconnect() error {
 	s.mu.Lock()
+	s.wantReconnect = false
 	eng := s.engine
 	if eng == nil {
 		if s.state == StateError {
@@ -267,6 +282,27 @@ func (s *Service) Disconnect() error {
 	s.addLog("info", "Disconnected cleanly.")
 	s.broadcast()
 	return nil
+}
+
+// SetAutoReconnect updates whether USBMode should automatically restore the tunnel after USB replug.
+func (s *Service) SetAutoReconnect(enabled bool) StatusSnapshot {
+	s.mu.Lock()
+	s.autoReconnect = enabled
+	if !enabled {
+		s.wantReconnect = false
+	}
+	snap := s.snapshotLocked()
+	s.mu.Unlock()
+	s.addLog("info", fmt.Sprintf("Auto-reconnect on USB replug set to %v", enabled))
+	s.broadcast()
+	return snap
+}
+
+// AutoReconnectEnabled returns the current auto-reconnect setting.
+func (s *Service) AutoReconnectEnabled() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.autoReconnect
 }
 
 // Status returns the latest immutable snapshot of daemon state, metrics, history, and devices.
@@ -375,7 +411,39 @@ func (s *Service) devicePollLoop() {
 			if s.refreshDevices() {
 				s.broadcast()
 			}
+			s.maybeAutoReconnect()
 		}
+	}
+}
+
+func (s *Service) maybeAutoReconnect() {
+	s.mu.RLock()
+	shouldTry := s.autoReconnect && s.wantReconnect && (s.state == StateDisconnected || s.state == StateError)
+	req := s.lastConnectReq
+	var matched bool
+	for _, d := range s.devices {
+		if d.State != "device" {
+			continue
+		}
+		if req.Serial == "" || d.Serial == req.Serial {
+			matched = true
+			break
+		}
+	}
+	s.mu.RUnlock()
+
+	if !shouldTry || !matched {
+		return
+	}
+
+	s.addLog("info", "USB device re-detected — auto-reconnecting tunnel...")
+	if _, err := s.Connect(context.Background(), req); err != nil {
+		// Keep wantReconnect true so subsequent polls can retry once the device settles.
+		s.mu.Lock()
+		if s.autoReconnect {
+			s.wantReconnect = true
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -427,12 +495,13 @@ func (s *Service) snapshotLocked() StatusSnapshot {
 	copy(devices, s.devices)
 
 	snap := StatusSnapshot{
-		Version:   DaemonVersion,
-		PID:       os.Getpid(),
-		OS:        runtime.GOOS,
-		Arch:      runtime.GOARCH,
-		Elevated:  s.isElevated(),
-		State:     s.state,
+		Version:       DaemonVersion,
+		PID:           os.Getpid(),
+		OS:            runtime.GOOS,
+		Arch:          runtime.GOARCH,
+		Elevated:      s.isElevated(),
+		AutoReconnect: s.autoReconnect,
+		State:         s.state,
 		Mode:      s.mode,
 		LastError: s.lastError,
 		Metrics:   s.lastMetrics,

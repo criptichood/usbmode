@@ -21,6 +21,7 @@ import {
   fetchLogs,
   fetchStatus,
   refreshDevices,
+  setAutoReconnect,
   setTrayStatus,
 } from './api';
 import { DeviceCard } from './components/DeviceCard';
@@ -220,6 +221,16 @@ export default function App() {
     }
   };
 
+  const handleToggleAutoReconnect = async () => {
+    const next = !(status?.auto_reconnect ?? true);
+    try {
+      const updated = await setAutoReconnect(next);
+      setStatus(updated);
+    } catch (err) {
+      recordClientError(err instanceof Error ? err.message : 'Failed to update auto-reconnect');
+    }
+  };
+
   const rxBps = status?.metrics.rx_bytes_per_sec ?? 0;
   const txBps = status?.metrics.tx_bytes_per_sec ?? 0;
   const rxTotal = status?.metrics.bytes_rx_total ?? 0;
@@ -362,6 +373,30 @@ export default function App() {
               Clicking Connect will request administrator permission once to create your virtual network card.
             </p>
           )}
+
+          {/* Auto-Reconnect Switch */}
+          <div className="mt-3 flex items-center justify-between border-t border-current/10 pt-2.5">
+            <span id="auto-reconnect-label" className="text-muted text-xs">
+              Auto-reconnect if USB replugs
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={status?.auto_reconnect ?? true}
+              aria-labelledby="auto-reconnect-label"
+              disabled={daemonOffline}
+              onClick={handleToggleAutoReconnect}
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-40 ${
+                (status?.auto_reconnect ?? true) ? 'bg-emerald-500' : 'bg-slate-600'
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                  (status?.auto_reconnect ?? true) ? 'translate-x-4.5' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
         </section>
 
         {/* Copyable Error Alert (Accessible live region only for errors) */}

@@ -48,6 +48,16 @@ func ConfigureTUN(cfg Config) (*RouteHandle, error) {
 		return nil, fmt.Errorf("add 128.0.0.0/1 route: %w", err)
 	}
 
+	// Best-effort IPv6 leak prevention so IPv6 traffic doesn't bypass the IPv4 TUN over Wi-Fi.
+	ipv6Guarded := false
+	if err := runCmd("ip", "-6", "route", "replace", "::/1", "dev", iface); err == nil {
+		if err2 := runCmd("ip", "-6", "route", "replace", "8000::/1", "dev", iface); err2 == nil {
+			ipv6Guarded = true
+		} else {
+			_ = runCmd("ip", "-6", "route", "del", "::/1", "dev", iface)
+		}
+	}
+
 	dnsViaResolvectl := false
 	if _, err := exec.LookPath("resolvectl"); err == nil {
 		args := append([]string{"dns", iface}, cfg.DNSServers...)
@@ -63,6 +73,10 @@ func ConfigureTUN(cfg Config) (*RouteHandle, error) {
 		cleanup: func() error {
 			if dnsViaResolvectl {
 				_ = runCmd("resolvectl", "revert", iface)
+			}
+			if ipv6Guarded {
+				_ = runCmd("ip", "-6", "route", "del", "::/1", "dev", iface)
+				_ = runCmd("ip", "-6", "route", "del", "8000::/1", "dev", iface)
 			}
 			_ = runCmd("ip", "route", "del", "0.0.0.0/1", "dev", iface)
 			_ = runCmd("ip", "route", "del", "128.0.0.0/1", "dev", iface)

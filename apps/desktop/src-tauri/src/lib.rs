@@ -62,16 +62,28 @@ fn find_daemon_binary(app: &AppHandle) -> Result<PathBuf, String> {
     ))
 }
 
-fn request_daemon_shutdown() {
+fn post_daemon_endpoint(path: &str) {
     if let Ok(mut stream) = TcpStream::connect_timeout(
         &DAEMON_ADDR.parse().unwrap(),
-        Duration::from_millis(300),
+        Duration::from_millis(400),
     ) {
         use std::io::Write;
-        let _ = stream.write_all(
-            b"POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1:47192\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: 127.0.0.1:47192\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            path
         );
+        let _ = stream.write_all(req.as_bytes());
     }
+}
+
+fn request_daemon_disconnect() {
+    post_daemon_endpoint("/api/disconnect");
+}
+
+fn request_daemon_shutdown() {
+    post_daemon_endpoint("/api/disconnect");
+    std::thread::sleep(Duration::from_millis(120));
+    post_daemon_endpoint("/api/shutdown");
 }
 
 fn wait_for_daemon(up: bool, timeout_ms: u64) -> bool {
@@ -205,8 +217,9 @@ fn set_tray_title(app: AppHandle, title: String) -> Result<(), String> {
 
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_i = MenuItem::with_id(app, "show", "Open USBMode", true, None::<&str>)?;
+    let disconnect_i = MenuItem::with_id(app, "disconnect", "Disconnect Tunnel", true, None::<&str>)?;
     let quit_i = MenuItem::with_id(app, "quit", "Quit USBMode", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
+    let menu = Menu::with_items(app, &[&show_i, &disconnect_i, &quit_i])?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
@@ -218,6 +231,11 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
+            }
+            "disconnect" => {
+                std::thread::spawn(|| {
+                    request_daemon_disconnect();
+                });
             }
             "quit" => {
                 request_daemon_shutdown();
@@ -234,8 +252,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             {
                 let app = tray.app_handle();
                 if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
+                    if w.is_visible().unwrap_or(false) {
+                        let _ = w.hide();
+                    } else {
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
                 }
             }
         });
@@ -261,8 +283,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                let _ = window;
+            // Hide to macOS Menu Bar / System Tray when closing window so active internet tethering stays alive.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![

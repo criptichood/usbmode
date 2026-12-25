@@ -82,3 +82,16 @@ export async function disconnectTunnel(): Promise<StatusSnapshot> {
   if (!res.ok) throw new Error(`Disconnect failed (${res.status})`);
   return res.json();
 }
+
+export async function setAutoReconnect(enabled: boolean): Promise<StatusSnapshot> {
+  const res = await fetch(`${DAEMON_URL}/api/settings`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-USBMode-Client': 'desktop',
+    },
+    body: JSON.stringify({ auto_reconnect: enabled }),
+  });
+  if (!res.ok) throw new Error(`Update settings failed (${res.status})`);
+  return res.json();
+}

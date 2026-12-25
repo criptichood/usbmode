@@ -17,7 +17,7 @@ import (
 	"github.com/criptichood/usbmode/internal/tunnel"
 )
 
-const version = "0.2.0-phase1b"
+const version = protocol.Version
 
 func main() {
 	if len(os.Args) < 2 {

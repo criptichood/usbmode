@@ -10,6 +10,9 @@ import (
 )
 
 const (
+	// Version is the single SemVer source of truth shared by usbmode-cli, usbmode-daemon, and usbmode-agent.
+	Version = "0.3.0"
+
 	// AgentRemotePath is the path on Android where usbmode-agent is uploaded and executed.
 	AgentRemotePath = "/data/local/tmp/usbmode-agent"
 
