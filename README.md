@@ -6,12 +6,12 @@
 
 **Share your Android phone's internet and VPN over USB, and transfer files between Android and macOS, Linux, or Windows with no phone app required.**
 
-[![Latest Release](https://img.shields.io/github/v/release/criptichood/usbmode?style=flat-square&color=10b981)](https://github.com/criptichood/usbmode/releases)
+[![Latest Release](https://img.shields.io/github/v/release/criptichood/usbmode?style=flat-square&color=10b981)](https://github.com/criptichood/usbmode/releases/latest)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/criptichood/usbmode/build.yml?style=flat-square&label=build)](https://github.com/criptichood/usbmode/actions)
-[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-blue?style=flat-square)](#download)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-blue?style=flat-square)](https://github.com/criptichood/usbmode/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
-[Download](#download) · [Quick Start](#quick-start) · [Features](#features) · [Build from Source](#build-from-source) · [License](#license)
+[**Download Latest Release**](https://github.com/criptichood/usbmode/releases/latest) · [Quick Start](#quick-start) · [Features](#features) · [Build from Source](#build-from-source) · [License](#license)
 
 </div>
 
@@ -28,13 +28,13 @@ You do **not** need to install PdaNet+ or any third-party app on your Android ph
 
 ## Download
 
-Download the latest installer for your operating system from [**GitHub Releases**](https://github.com/criptichood/usbmode/releases):
+Get the latest installers directly from [**GitHub Releases**](https://github.com/criptichood/usbmode/releases/latest):
 
-| Platform | Package | Setup Note |
+| Platform | Installer | Setup Note |
 | --- | --- | --- |
-| **macOS** (Apple Silicon & Intel) | `.dmg` | Drag `USBMode.app` into Applications |
-| **Linux** (x64) | `.AppImage`, `.deb` | Run `./packaging/linux/install-linux.sh` once for USB access |
-| **Windows** (x64) | `.exe`, `.msi` | Includes the official signed Wintun driver |
+| **macOS** (Apple Silicon & Intel) | [Download `.dmg`](https://github.com/criptichood/usbmode/releases/latest) | Drag `USBMode.app` into Applications |
+| **Linux** (x64) | [Download `.AppImage` / `.deb`](https://github.com/criptichood/usbmode/releases/latest) | Run `./packaging/linux/install-linux.sh` once for USB access |
+| **Windows** (x64) | [Download `.exe` / `.msi`](https://github.com/criptichood/usbmode/releases/latest) | Includes the official signed Wintun driver |
 
 ---
 

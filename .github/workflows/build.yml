@@ -132,15 +132,35 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
-      - name: Build Tauri v2 bundle (native target)
-        if: matrix.rust_target == ''
+      - name: Disable macOS Spotlight indexing (prevents hdiutil Resource busy on DMG eject)
+        if: runner.os == 'macOS'
+        run: |
+          sudo mdutil -a -i off || true
+
+      - name: Build Tauri v2 bundle (macOS with DMG eject retry)
+        if: runner.os == 'macOS'
+        working-directory: apps/desktop
+        env:
+          CI: 'true'
+        run: |
+          for attempt in 1 2 3; do
+            echo "=== Tauri macOS build attempt $attempt ==="
+            hdiutil detach /Volumes/USBMode -force 2>/dev/null || true
+            if [ -n "${{ matrix.rust_target }}" ]; then
+              npm run tauri build -- --target "${{ matrix.rust_target }}" && exit 0
+            else
+              npm run tauri build && exit 0
+            fi
+            echo "DMG bundling hit transient hdiutil busy error; detaching and retrying..."
+            hdiutil detach /Volumes/USBMode -force 2>/dev/null || true
+            sleep 3
+          done
+          exit 1
+
+      - name: Build Tauri v2 bundle (Linux / Windows)
+        if: runner.os != 'macOS'
         working-directory: apps/desktop
         run: npm run tauri build
-
-      - name: Build Tauri v2 bundle (cross-target ${{ matrix.rust_target }})
-        if: matrix.rust_target != ''
-        working-directory: apps/desktop
-        run: npm run tauri build -- --target ${{ matrix.rust_target }}
 
       - name: Upload macOS bundles (.dmg)
         if: runner.os == 'macOS'
