@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "targets": ["nsis", "msi"],
+    "resources": {
+      "../../../bin/usbmode-daemon.exe": "usbmode-daemon.exe",
+      "../../../bin/wintun.dll": "wintun.dll"
+    }
+  }
+}

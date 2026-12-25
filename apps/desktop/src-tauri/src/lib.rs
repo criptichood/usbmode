@@ -104,13 +104,21 @@ fn ensure_daemon(app: AppHandle) -> Result<String, String> {
     }
 
     let bin = find_daemon_binary(&app)?;
-    Command::new(&bin)
-        .arg("--addr")
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--addr")
         .arg(DAEMON_ADDR)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd.spawn()
         .map_err(|e| format!("Failed to start usbmode-daemon: {}", e))?;
 
     if wait_for_daemon(true, 4500) {
@@ -180,22 +188,48 @@ fn elevate_daemon(app: AppHandle) -> Result<String, String> {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
     {
-        return Err("Automatic elevation for this OS will be added in Phase 4.".into());
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let escaped_bin = bin_str.replace('\'', "''");
+        let ps_cmd = format!(
+            "Start-Process -FilePath '{}' -ArgumentList '--addr','{}' -Verb RunAs -WindowStyle Hidden",
+            escaped_bin, DAEMON_ADDR
+        );
+        let status = Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("Failed to invoke Windows UAC prompt: {}", e))?;
+
+        if !status.success() {
+            let _ = ensure_daemon(app);
+            return Err("Administrator authorization (UAC) was cancelled.".into());
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        return Err("Automatic elevation is not supported on this OS.".into());
     }
 
     if wait_for_daemon(true, 6000) {
         Ok("elevated".into())
     } else {
-        let log_tail = std::fs::read_to_string("/tmp/usbmode-daemon.log")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let log_tail = if cfg!(target_os = "windows") {
+            String::new()
+        } else {
+            std::fs::read_to_string("/tmp/usbmode-daemon.log")
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
         // Recover user-level daemon so UI stays responsive
         let _ = ensure_daemon(app);
         if log_tail.is_empty() {
-            Err("Elevated usbmode-daemon failed to start (empty /tmp/usbmode-daemon.log)".into())
+            Err("Elevated usbmode-daemon failed to start (ensure wintun.dll is present on Windows or check /tmp/usbmode-daemon.log on macOS/Linux)".into())
         } else {
             Err(format!("Elevated usbmode-daemon failed to start: {}", log_tail))
         }

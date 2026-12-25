@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -57,17 +58,40 @@ func NewClient(explicitPath string) (*Client, error) {
 		return &Client{BinaryPath: explicitPath, userHome: realHome}, nil
 	}
 
-	if p, err := exec.LookPath("adb"); err == nil {
+	binName := "adb"
+	if runtime.GOOS == "windows" {
+		binName = "adb.exe"
+	}
+
+	if p, err := exec.LookPath(binName); err == nil {
 		return &Client{BinaryPath: p, userHome: realHome}, nil
 	}
 
-	candidates := []string{
-		filepath.Join(realHome, ".local", "opt", "platform-tools", "adb"),
-		filepath.Join(realHome, "Library", "Android", "sdk", "platform-tools", "adb"),
-		filepath.Join(realHome, "Android", "Sdk", "platform-tools", "adb"),
-		"/opt/homebrew/bin/adb",
-		"/usr/local/bin/adb",
-		"/usr/bin/adb",
+	var candidates []string
+	if exe, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), binName))
+	}
+
+	if runtime.GOOS == "windows" {
+		localAppData := os.Getenv("LOCALAPPDATA")
+		if localAppData != "" {
+			candidates = append(candidates, filepath.Join(localAppData, "Android", "Sdk", "platform-tools", "adb.exe"))
+		}
+		candidates = append(candidates,
+			filepath.Join(realHome, ".local", "opt", "platform-tools", "adb.exe"),
+			filepath.Join(realHome, "AppData", "Local", "Android", "Sdk", "platform-tools", "adb.exe"),
+			`C:\platform-tools\adb.exe`,
+			`C:\Program Files\Android\platform-tools\adb.exe`,
+		)
+	} else {
+		candidates = append(candidates,
+			filepath.Join(realHome, ".local", "opt", "platform-tools", "adb"),
+			filepath.Join(realHome, "Library", "Android", "sdk", "platform-tools", "adb"),
+			filepath.Join(realHome, "Android", "Sdk", "platform-tools", "adb"),
+			"/opt/homebrew/bin/adb",
+			"/usr/local/bin/adb",
+			"/usr/bin/adb",
+		)
 	}
 	for _, c := range candidates {
 		if st, err := os.Stat(c); err == nil && !st.IsDir() {

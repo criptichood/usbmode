@@ -2,7 +2,7 @@ GO ?= $(shell which go 2>/dev/null || echo "$(HOME)/.local/opt/go/bin/go")
 BIN_DIR := bin
 AGENT_EMBED_DIR := internal/agentbin/bin
 
-.PHONY: all agent cli daemon desktop-ui desktop-build clean test
+.PHONY: all agent cli daemon desktop-ui desktop-build install-macos clean test
 
 all: agent cli daemon
 
@@ -25,8 +25,16 @@ daemon: agent
 desktop-ui:
 	cd apps/desktop && npm run build
 
-desktop-build: daemon
+desktop-build: all
 	cd apps/desktop && PATH="$(HOME)/.cargo/bin:$(PATH)" npm run tauri build
+
+install-macos: desktop-build
+	@pkill -f "USBMode.app" 2>/dev/null || true
+	@curl -sS -X POST http://127.0.0.1:47192/api/disconnect >/dev/null 2>&1 || true
+	@curl -sS -X POST http://127.0.0.1:47192/api/shutdown >/dev/null 2>&1 || true
+	@rm -rf /Applications/USBMode.app
+	@cp -R apps/desktop/src-tauri/target/release/bundle/macos/USBMode.app /Applications/USBMode.app
+	@echo "Installed /Applications/USBMode.app (in sync with DMG bundle)."
 
 test:
 	$(GO) test ./...

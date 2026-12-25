@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "../../../bin/usbmode-daemon": "usbmode-daemon"
+    }
+  }
+}

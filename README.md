@@ -1,8 +1,8 @@
 # USBMode
 
-**Version:** `0.3.0`
+**Version:** `0.4.0`
 
-Cross-platform desktop application (**macOS & Linux ready**, **Windows planned**) that shares an Android phone's internet connection — **including any active mobile VPN** — over USB via a dedicated virtual network card, with **zero Android app required**.
+Cross-platform desktop application (**macOS, Linux & Windows**) that shares an Android phone's internet connection — **including any active mobile VPN** — over USB via a dedicated virtual network card, with **zero Android app required**.
 
 ## No Android App (No PdaNet+) Required!
 
@@ -21,12 +21,12 @@ Unlike native Android USB tethering (which routes at the kernel level and bypass
 2. Automatically pushes our tiny, embedded static **`usbmode-agent`** binary (`arm64-v8a` / `armeabi-v7a`) to `/data/local/tmp` on the phone.
 3. Launches `usbmode-agent` over an isolated Linux abstract Unix socket (`@usbmode_<sid>`). Because the agent runs as UID `2000`, Android's policy routing automatically sends its outbound connections through your phone's active VPN (`tun0`) without touching Android's `VpnService`.
 4. Multiplexes all desktop TCP & UDP/DNS streams over a single persistent USB/ADB stream using `yamux` — with instant auto-cleanup on unplug (`stdin` EOF) and optional auto-reconnect when replugged.
-5. Creates a dedicated **Virtual Network Card (TUN)** via embedded `tun2socks/v2` (`gVisor` TCP/IP stack) — `utun` on macOS, `usbmode0` on Linux — so **all apps** (browsers, terminal, Git, VS Code, etc.) route transparently through your phone's VPN without touching OS System Proxy settings, with IPv6 leak prevention and clean route/DNS restoration on disconnect.
+5. Creates a dedicated **Virtual Network Card (TUN)** via embedded `tun2socks/v2` (`gVisor` TCP/IP stack) — `utun` on macOS, `usbmode0` on Linux, and signed WireGuard **`Wintun`** (`USBMode` adapter) on Windows — so **all apps** (browsers, terminal, Git, VS Code, etc.) route transparently through your phone's VPN without touching OS System Proxy settings, with IPv6 leak prevention and clean route/DNS restoration on disconnect.
 
-## Desktop App (macOS & Linux)
+## Desktop App (macOS, Linux & Windows)
 
 ### Features
-* **Virtual NIC (All Apps)** mode (dedicated `utun` / `usbmode0` adapter with one-click native macOS admin prompt or Linux `pkexec`) + **Proxy Only (No Admin)** fallback mode (`127.0.0.1:1080`, unified SOCKS5 + HTTP/HTTPS CONNECT).
+* **Virtual NIC (All Apps)** mode (dedicated `utun` / `usbmode0` / Windows `Wintun` adapter with one-click native macOS admin prompt, Linux `pkexec`, or Windows UAC) + **Proxy Only (No Admin)** fallback mode (`127.0.0.1:1080`, unified SOCKS5 + HTTP/HTTPS CONNECT).
 * **Live Bandwidth Telemetry:** Real-time Download/Upload speeds, 60-second area chart, session totals, and live macOS menu bar speed indicator (`↓ KB/s`).
 * **Hide-to-Tray & Auto-Reconnect:** Closing the window keeps your connection running in the menu bar / system tray; optional **Auto-reconnect if USB replugs**.
 * **Diagnostics Drawer:** Dedicated **Connection Log** and **Error Log** tabs with one-click copy.
@@ -37,7 +37,13 @@ Unlike native Android USB tethering (which routes at the kernel level and bypass
 ```
 Installs `udev` rules for Xiaomi/Redmi, Google, Samsung, OnePlus, Motorola, OPPO, Vivo, Huawei, Sony, and generic ADB interfaces.
 
-## Build & Run from Source
+### Build & Bundle on Windows (`.exe` NSIS & `.msi`)
+```powershell
+.\packaging\windows\build-windows.ps1
+```
+Automatically builds the static Android agents, `usbmode.exe`, `usbmode-daemon.exe`, fetches the official signed WireGuard `wintun.dll`, and builds both the NSIS `.exe` installer and `.msi` installer via Tauri v2.
+
+## Build & Run from Source (macOS & Linux)
 
 ```bash
 # 1. Build embedded Android ARM64/ARMv7 agents + desktop CLI & daemon
@@ -68,11 +74,12 @@ curl --proxy socks5h://127.0.0.1:1080 https://api.ipify.org
 * `cmd/usbmode-daemon/` — Headless control & real-time telemetry daemon (`127.0.0.1:47192`, JSON REST + 1s SSE stream).
 * `apps/desktop/` — Tauri v2 + React + TypeScript + Tailwind CSS desktop app & native menu bar / system tray utility.
 * `packaging/linux/` — Linux Android `udev` rules & one-command setup script.
-* `.github/workflows/build.yml` — Automated CI tests & macOS (`.dmg`) + Linux (`.AppImage`/`.deb`) builds.
-* `internal/adb/` — ADB discovery, ABI detection, SHA-256 cached agent push, `sudo`-safe RSA key handling, lifecycle & port forwarding.
+* `packaging/windows/` — Windows PowerShell build & Wintun bundling script (`.exe` / `.msi`).
+* `.github/workflows/build.yml` — Automated CI tests & macOS (`.dmg`), Linux (`.AppImage`/`.deb`), and Windows (`.exe`/`.msi`) builds.
+* `internal/adb/` — Cross-platform ADB discovery (macOS/Linux/Windows `adb.exe`), ABI detection, SHA-256 cached agent push, `sudo`-safe RSA key handling, lifecycle & port forwarding.
 * `internal/tunnel/` — Desktop `yamux` tunnel engine and byte-counted stream bridge.
 * `internal/tunstack/` — Embedded `tun2socks/v2` (`gVisor` TCP/IP stack) driving the virtual network card.
-* `internal/osnet/` — Cross-platform OS routing, DNS & IPv6 leak guard (`net_darwin.go`, `net_linux.go`, `net_other.go`).
+* `internal/osnet/` — Cross-platform OS routing, DNS & IPv6 leak guard (`net_darwin.go`, `net_linux.go`, `net_windows.go`, `net_other.go`).
 * `internal/daemon/` — Daemon state machine, auto-reconnect, 60s throughput history, structured log ring buffer, and loopback HTTP/SSE API.
 * `internal/proxy/` — Unified Direct Stream (`0x01`), SOCKS5 (`0x05`), and HTTP/HTTPS CONNECT handler.
 * `internal/metrics/` — Thread-safe atomic Rx/Tx byte counters and throughput sampling.

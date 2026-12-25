@@ -2,6 +2,13 @@
 
 All notable changes to **USBMode** follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] — Phase 4: Windows Support (`.exe` / `.msi` + Wintun)
+* Implemented native Windows virtual network card networking (`internal/osnet/net_windows.go`) using WireGuard `Wintun` (`USBMode` adapter), static IP/DNS/metric, split-default IPv4 routes, IPv6 leak guard, Administrator UAC privilege check, and hidden-window subprocess execution.
+* Added Windows `adb.exe` auto-discovery (`internal/adb/adb.go`).
+* Implemented Windows UAC elevation (`Start-Process -Verb RunAs -WindowStyle Hidden`) and `CREATE_NO_WINDOW` daemon launch in Tauri v2 (`apps/desktop/src-tauri/src/lib.rs`).
+* Split Tauri bundle resources into OS-specific overlays (`tauri.macos.conf.json`, `tauri.linux.conf.json`, `tauri.windows.conf.json` bundling `usbmode-daemon.exe` + signed `wintun.dll`) and generated `icon.ico`.
+* Added `packaging/windows/build-windows.ps1` and expanded GitHub Actions CI (`.github/workflows/build.yml`) to build Windows `.exe` (NSIS) and `.msi` installers alongside macOS `.dmg` and Linux `.AppImage`/`.deb`.
+
 ## [0.3.0] — Phase 3: macOS & Linux Hardening + Bundling
 * Unified SemVer (`0.3.0`) across `usbmode-cli`, `usbmode-daemon`, `usbmode-agent`, and `apps/desktop` (Tauri v2).
 * Added IPv6 leak guard (`::/1` + `8000::/1`) on macOS `utun` and Linux `usbmode0` TUN routes.

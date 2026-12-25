@@ -1,20 +1,20 @@
-//go:build !darwin && !linux
+//go:build !darwin && !linux && !windows
 
 package osnet
 
 import "errors"
 
-// DefaultTUNName returns the virtual adapter name for future platforms (e.g. Windows Wintun).
+// DefaultTUNName returns the default virtual adapter name for other platforms.
 func DefaultTUNName() string {
-	return "USBMode"
+	return "usbmode0"
 }
 
 // CheckPrivileges checks privileges on unsupported platforms.
 func CheckPrivileges() error {
-	return errors.New("TUN virtual network card mode is not yet implemented for this OS (Phase 4: Windows Wintun); use --mode proxy")
+	return errors.New("TUN virtual network card mode is not implemented for this OS; use --mode proxy")
 }
 
-// ConfigureTUN is a placeholder for Phase 4 Windows Wintun integration.
+// ConfigureTUN is a fallback stub for unsupported operating systems.
 func ConfigureTUN(cfg Config) (*RouteHandle, error) {
-	return nil, errors.New("TUN virtual network card mode is not yet implemented for this OS; use --mode proxy")
+	return nil, errors.New("TUN virtual network card mode is not implemented for this OS; use --mode proxy")
 }
