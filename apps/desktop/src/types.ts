@@ -60,3 +60,43 @@ export interface StatusSnapshot {
   history: SpeedPoint[];
   devices: AndroidDevice[];
 }
+
+export interface StorageVolume {
+  id: string;
+  label: string;
+  path: string;
+  kind: 'internal' | 'sdcard' | string;
+  total_bytes: number;
+  free_bytes: number;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  mod_time: number;
+}
+
+export interface FileListResponse {
+  serial: string;
+  path: string;
+  downloads_dir: string;
+  volumes: StorageVolume[];
+  entries: FileEntry[];
+}
+
+export interface TransferResult {
+  name: string;
+  remote_path: string;
+  local_path?: string;
+  size_bytes: number;
+  duration_ms: number;
+  bytes_per_sec: number;
+}
+
+export interface BulkDownloadItem {
+  remote_path: string;
+  local_dir?: string;
+  local_path?: string;
+}

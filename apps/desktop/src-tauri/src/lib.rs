@@ -249,6 +249,94 @@ fn set_tray_title(app: AppHandle, title: String) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_existing_dir(candidate: Option<String>) -> Option<PathBuf> {
+    let raw = candidate?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut path = PathBuf::from(trimmed);
+    // Walk up until we find an existing directory (e.g. if Downloads/Documents hasn't been created yet)
+    loop {
+        if path.is_dir() {
+            return Some(path);
+        }
+        if !path.pop() {
+            return None;
+        }
+    }
+}
+
+#[tauri::command]
+async fn pick_folder(
+    app: AppHandle,
+    prompt: Option<String>,
+    default_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let title = prompt.unwrap_or_else(|| "Select download folder".into());
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(&title);
+
+    if let Some(dir) = resolve_existing_dir(default_dir) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+
+    let picked = dialog.pick_folder().await;
+    Ok(picked.map(|h| h.path().to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+async fn pick_save_file(
+    app: AppHandle,
+    default_name: String,
+    default_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Save file from Android")
+        .set_file_name(&default_name);
+
+    if let Some(dir) = resolve_existing_dir(default_dir) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+
+    let picked = dialog.save_file().await;
+    Ok(picked.map(|h| h.path().to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn reveal_in_finder(path: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Failed to reveal in Finder: {}", e))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let p = PathBuf::from(&path);
+        let target = if p.is_dir() { p } else { p.parent().unwrap_or(&p).to_path_buf() };
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder: {}", e))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(format!("/select,{}", path))
+            .spawn()
+            .map_err(|e| format!("Failed to reveal in Explorer: {}", e))?;
+    }
+    Ok(())
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show_i = MenuItem::with_id(app, "show", "Open USBMode", true, None::<&str>)?;
     let disconnect_i = MenuItem::with_id(app, "disconnect", "Disconnect Tunnel", true, None::<&str>)?;
@@ -326,7 +414,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ensure_daemon,
             elevate_daemon,
-            set_tray_title
+            set_tray_title,
+            pick_folder,
+            pick_save_file,
+            reveal_in_finder
         ])
         .run(tauri::generate_context!())
         .expect("error while running USBMode desktop application");

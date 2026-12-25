@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Check,
   Copy,
+  FolderOpen,
   Globe,
   Loader2,
   Network,
@@ -25,6 +26,7 @@ import {
   setTrayStatus,
 } from './api';
 import { DeviceCard } from './components/DeviceCard';
+import { FileTransferPanel } from './components/FileTransferPanel';
 import { LogDrawer, type LogTab } from './components/LogDrawer';
 import { SpeedChart } from './components/SpeedChart';
 import { formatBytes, formatRate, formatUptime } from './format';
@@ -43,6 +45,7 @@ export default function App() {
   const [copiedError, setCopiedError] = useState(false);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logTab, setLogTab] = useState<LogTab>('connection');
+  const [activeView, setActiveView] = useState<'tether' | 'files'>('tether');
 
   const eventSourceRef = useRef<EventSource | null>(null);
   const nextClientErrId = useRef(1_000_000);
@@ -287,8 +290,77 @@ export default function App() {
         </div>
       </header>
 
+      {/* Primary View Switcher: Tether | Files */}
+      <nav
+        className="subtle-surface grid grid-cols-2 gap-1 rounded-xl p-1"
+        aria-label="Primary workspace"
+      >
+        <button
+          type="button"
+          aria-pressed={activeView === 'tether'}
+          onClick={() => setActiveView('tether')}
+          className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-all ${
+            activeView === 'tether'
+              ? 'card-surface text-emerald-500 shadow-xs'
+              : 'text-muted hover:text-current'
+          }`}
+        >
+          <Network className="h-3.5 w-3.5" aria-hidden="true" />
+          USB Tether
+        </button>
+        <button
+          type="button"
+          aria-pressed={activeView === 'files'}
+          onClick={() => setActiveView('files')}
+          className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-all ${
+            activeView === 'files'
+              ? 'card-surface text-emerald-500 shadow-xs'
+              : 'text-muted hover:text-current'
+          }`}
+        >
+          <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+          File Transfer
+        </button>
+      </nav>
+
       {/* Main Content */}
       <main className="flex flex-1 flex-col gap-3.5">
+        {/* Copyable Error Alert (visible in both Tether & File Transfer views) */}
+        {activeErrorText && (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400"
+          >
+            <p className="select-text break-words font-mono leading-relaxed">{activeErrorText}</p>
+            <button
+              type="button"
+              onClick={handleCopyError}
+              className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-300 transition-colors hover:bg-rose-500/20"
+              aria-label="Copy error message"
+            >
+              {copiedError ? (
+                <>
+                  <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" aria-hidden="true" />
+                  Copy
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
+        {activeView === 'files' ? (
+          <FileTransferPanel
+            device={readyDevice}
+            onError={recordClientError}
+            onActivity={() => void loadLogs()}
+          />
+        ) : (
+          <>
         {/* Connection Hero Card */}
         <section className="card-surface rounded-2xl p-4">
           <div className="flex items-center justify-between gap-4">
@@ -399,34 +471,6 @@ export default function App() {
           </div>
         </section>
 
-        {/* Copyable Error Alert (Accessible live region only for errors) */}
-        {activeErrorText && (
-          <div
-            role="alert"
-            className="flex items-start justify-between gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400"
-          >
-            <p className="select-text break-words font-mono leading-relaxed">{activeErrorText}</p>
-            <button
-              type="button"
-              onClick={handleCopyError}
-              className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-300 transition-colors hover:bg-rose-500/20"
-              aria-label="Copy error message"
-            >
-              {copiedError ? (
-                <>
-                  <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
-                  Copied
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3 w-3" aria-hidden="true" />
-                  Copy
-                </>
-              )}
-            </button>
-          </div>
-        )}
-
         {/* Live Speed Cards */}
         <div className="grid grid-cols-2 gap-3">
           <div className="card-surface rounded-2xl p-3.5">
@@ -468,6 +512,8 @@ export default function App() {
           refreshing={refreshing}
           disabled={isConnected || isTransitioning}
         />
+          </>
+        )}
 
         {/* Diagnostics Drawer (Connection Log + Error Log) */}
         <LogDrawer

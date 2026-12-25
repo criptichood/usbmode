@@ -31,6 +31,13 @@ func NewServer(addr string, svc *Service, onShutdown func()) *Server {
 	mux.HandleFunc("/api/connect", s.handleConnect)
 	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
 	mux.HandleFunc("/api/settings", s.handleSettings)
+	mux.HandleFunc("/api/files", s.handleListFiles)
+	mux.HandleFunc("/api/files/upload", s.handleUploadFile)
+	mux.HandleFunc("/api/files/push-paths", s.handlePushPaths)
+	mux.HandleFunc("/api/files/download", s.handleDownloadFile)
+	mux.HandleFunc("/api/files/download-bulk", s.handleDownloadBulk)
+	mux.HandleFunc("/api/files/mkdir", s.handleMakeDir)
+	mux.HandleFunc("/api/files/delete", s.handleDeleteFile)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/shutdown", s.handleShutdown)
 
