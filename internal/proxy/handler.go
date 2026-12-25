@@ -13,13 +13,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/criptichood/usbmode/internal/protocol"
 )
 
-// DialFunc dials an outbound TCP connection on the phone (routed through tun0 VPN if active).
+// DialFunc dials an outbound TCP or UDP connection on the phone (routed through tun0 VPN if active).
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
 // Handler handles multiplexed proxy streams on the Android agent side,
-// auto-detecting SOCKS5 (0x05) vs HTTP / HTTP CONNECT on the same stream.
+// auto-detecting USBMode Direct Stream (0x01), SOCKS5 (0x05), or HTTP/HTTP CONNECT.
 type Handler struct {
 	Dial DialFunc
 }
@@ -36,7 +38,7 @@ func NewHandler(dial DialFunc) *Handler {
 	return &Handler{Dial: dial}
 }
 
-// ServeConn serves a single multiplexed stream (SOCKS5 or HTTP/CONNECT).
+// ServeConn serves a single multiplexed stream (Direct 0x01, SOCKS5 0x05, or HTTP/CONNECT).
 func (h *Handler) ServeConn(conn net.Conn) {
 	defer conn.Close()
 
@@ -46,11 +48,204 @@ func (h *Handler) ServeConn(conn net.Conn) {
 		return
 	}
 
-	if first[0] == 0x05 {
+	switch first[0] {
+	case protocol.StreamMagic:
+		h.handleDirectStream(conn, br)
+	case 0x05:
 		h.handleSOCKS5(conn, br)
+	default:
+		h.handleHTTP(conn, br)
+	}
+}
+
+// handleDirectStream serves USBMode's 0-RTT framed TCP/UDP stream protocol used by TUN mode.
+func (h *Handler) handleDirectStream(conn net.Conn, br *bufio.Reader) {
+	cmd, host, port, err := protocol.ReadStreamHeader(br)
+	if err != nil {
 		return
 	}
-	h.handleHTTP(conn, br)
+
+	targetAddr := protocol.JoinHostPortUint16(host, port)
+
+	switch cmd {
+	case protocol.CmdTCP:
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		upstream, err := h.Dial(ctx, "tcp", targetAddr)
+		cancel()
+		if err != nil {
+			_, _ = conn.Write([]byte{protocol.StatusFail})
+			return
+		}
+		defer upstream.Close()
+
+		if _, err := conn.Write([]byte{protocol.StatusOK}); err != nil {
+			return
+		}
+		relayBidirectional(conn, br, upstream)
+
+	case protocol.CmdUDP:
+		if port == 53 {
+			h.handleDirectDNS(conn, br, targetAddr)
+			return
+		}
+		h.handleDirectUDP(conn, br, targetAddr)
+
+	default:
+		_, _ = conn.Write([]byte{protocol.StatusFail})
+	}
+}
+
+// handleDirectDNS relays UDP:53 DNS queries over the phone's network/VPN, automatically
+// falling back to TCP:53 (RFC 1035) if the active mobile VPN drops raw UDP DNS packets.
+func (h *Handler) handleDirectDNS(conn net.Conn, br *bufio.Reader, targetAddr string) {
+	if _, err := conn.Write([]byte{protocol.StatusOK}); err != nil {
+		return
+	}
+
+	var buf []byte
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		query, err := protocol.ReadUDPFrame(br, buf)
+		if err != nil {
+			return
+		}
+		buf = query
+
+		resp, err := h.exchangeDNS(targetAddr, query)
+		if err != nil {
+			continue
+		}
+		if err := protocol.WriteUDPFrame(conn, resp); err != nil {
+			return
+		}
+	}
+}
+
+func (h *Handler) exchangeDNS(targetAddr string, query []byte) ([]byte, error) {
+	// 1. Fast path: UDP DNS directly to target.
+	if resp, err := h.exchangeDNSUDP(targetAddr, query, 1500*time.Millisecond); err == nil {
+		return resp, nil
+	}
+	// 2. Fallback: TCP DNS (RFC 1035) to target, then 1.1.1.1:53 / 8.8.8.8:53.
+	candidates := []string{targetAddr, "1.1.1.1:53", "8.8.8.8:53"}
+	var lastErr error
+	for _, srv := range candidates {
+		resp, err := h.exchangeDNSTCP(srv, query, 4*time.Second)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (h *Handler) exchangeDNSUDP(server string, query []byte, timeout time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	c, err := h.Dial(ctx, "udp", server)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	_ = c.SetDeadline(time.Now().Add(timeout))
+	if _, err := c.Write(query); err != nil {
+		return nil, err
+	}
+	resp := make([]byte, 4096)
+	n, err := c.Read(resp)
+	if err != nil {
+		return nil, err
+	}
+	return resp[:n], nil
+}
+
+func (h *Handler) exchangeDNSTCP(server string, query []byte, timeout time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	c, err := h.Dial(ctx, "tcp", server)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	_ = c.SetDeadline(time.Now().Add(timeout))
+	var lenBuf [2]byte
+	binary.BigEndian.PutUint16(lenBuf[:], uint16(len(query)))
+	if _, err := c.Write(lenBuf[:]); err != nil {
+		return nil, err
+	}
+	if _, err := c.Write(query); err != nil {
+		return nil, err
+	}
+	if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+		return nil, err
+	}
+	respLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if respLen == 0 || respLen > protocol.MaxUDPPayload {
+		return nil, errors.New("invalid TCP DNS response length")
+	}
+	resp := make([]byte, respLen)
+	if _, err := io.ReadFull(c, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+// handleDirectUDP relays framed UDP datagrams over a real phone UDP socket routed through tun0.
+func (h *Handler) handleDirectUDP(conn net.Conn, br *bufio.Reader, targetAddr string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	upstream, err := h.Dial(ctx, "udp", targetAddr)
+	cancel()
+	if err != nil {
+		_, _ = conn.Write([]byte{protocol.StatusFail})
+		return
+	}
+	defer upstream.Close()
+
+	if _, err := conn.Write([]byte{protocol.StatusOK}); err != nil {
+		return
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Stream -> Upstream UDP
+	go func() {
+		defer wg.Done()
+		var buf []byte
+		for {
+			_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+			pkt, err := protocol.ReadUDPFrame(br, buf)
+			if err != nil {
+				_ = upstream.Close()
+				return
+			}
+			buf = pkt
+			if _, err := upstream.Write(pkt); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Upstream UDP -> Stream
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 64*1024)
+		for {
+			_ = upstream.SetReadDeadline(time.Now().Add(60 * time.Second))
+			n, err := upstream.Read(buf)
+			if err != nil {
+				_ = conn.Close()
+				return
+			}
+			if err := protocol.WriteUDPFrame(conn, buf[:n]); err != nil {
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
 }
 
 func (h *Handler) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
@@ -105,11 +300,6 @@ func (h *Handler) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 			return
 		}
 		relayBidirectional(conn, br, upstream)
-
-	case 0x03: // UDP ASSOCIATE (for DNS/UDP over tun2socks later)
-		// Note: Standard SOCKS5 UDP ASSOCIATE uses an out-of-band UDP socket which cannot
-		// cross ADB directly; Phase 1b tun2socks will use framed UDP-over-stream or DNS-over-TCP.
-		writeSOCKS5Reply(conn, 0x07) // Command not supported over raw stream yet
 
 	default:
 		writeSOCKS5Reply(conn, 0x07) // Command not supported
@@ -197,7 +387,7 @@ func (h *Handler) handleHTTP(conn net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	// Plain HTTP proxy request (e.g., GET http://example.com/ HTTP/1.1)
+	// Plain HTTP proxy request
 	targetAddr := req.Host
 	if targetAddr == "" {
 		targetAddr = req.URL.Host
@@ -219,7 +409,6 @@ func (h *Handler) handleHTTP(conn net.Conn, br *bufio.Reader) {
 	}
 	defer upstream.Close()
 
-	// Strip hop-by-hop proxy headers and write normalized origin-form request.
 	req.RequestURI = ""
 	req.Header.Del("Proxy-Connection")
 	req.Header.Del("Proxy-Authenticate")

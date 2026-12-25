@@ -6,25 +6,43 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/criptichood/usbmode/internal/adb"
 	"github.com/criptichood/usbmode/internal/agentbin"
 	"github.com/criptichood/usbmode/internal/metrics"
+	"github.com/criptichood/usbmode/internal/osnet"
 	"github.com/criptichood/usbmode/internal/protocol"
+	"github.com/criptichood/usbmode/internal/tunstack"
 	"github.com/hashicorp/yamux"
+)
+
+// Mode determines how desktop traffic enters the USBMode tunnel.
+type Mode string
+
+const (
+	// ModeProxy exposes a local unified SOCKS5+HTTP proxy without requiring root/sudo.
+	ModeProxy Mode = "proxy"
+	// ModeTUN creates a dedicated OS virtual network card (utun/tun0/Wintun) that routes
+	// all system traffic transparently through the phone without touching System Proxy settings.
+	ModeTUN Mode = "tun"
 )
 
 // Config controls how a USBMode tunnel session is established.
 type Config struct {
+	Mode       Mode
 	Serial     string
 	ListenAddr string
 	ADBPath    string
+	TUNName    string
+	MTU        int
 }
 
 // Engine manages a live USBMode tunnel between the host and a connected Android phone.
 type Engine struct {
+	mode        Mode
 	adbClient   *adb.Client
 	device      adb.Device
 	listenAddr  string
@@ -34,6 +52,7 @@ type Engine struct {
 	agentProc *adb.AgentProcess
 	session   *yamux.Session
 	listener  net.Listener
+	tunStk    *tunstack.Stack
 	tracker   *metrics.Tracker
 
 	closeOnce sync.Once
@@ -41,8 +60,23 @@ type Engine struct {
 }
 
 // Start discovers the target Android device, deploys/starts usbmode-agent, establishes
-// the yamux-multiplexed ADB stream, and opens the local unified SOCKS5+HTTP proxy listener.
+// the yamux-multiplexed ADB stream, and starts the selected routing mode (TUN or Proxy).
 func Start(ctx context.Context, cfg Config) (*Engine, error) {
+	mode := Mode(strings.ToLower(strings.TrimSpace(string(cfg.Mode))))
+	if mode == "" {
+		mode = ModeProxy
+	}
+	if mode != ModeProxy && mode != ModeTUN {
+		return nil, fmt.Errorf("invalid mode %q (expected %q or %q)", cfg.Mode, ModeTUN, ModeProxy)
+	}
+
+	// Fail fast on privileges before pushing/launching anything on the phone.
+	if mode == ModeTUN {
+		if err := osnet.CheckPrivileges(); err != nil {
+			return nil, err
+		}
+	}
+
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = protocol.DefaultListenAddr
 	}
@@ -87,7 +121,6 @@ func Start(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, err
 	}
 
-	// Dial the forwarded abstract socket over USB/ADB and upgrade to yamux client.
 	adbConn, err := dialWithRetry(ctx, fmt.Sprintf("127.0.0.1:%d", forwardPort), 10, 150*time.Millisecond)
 	if err != nil {
 		client.RemoveForward(dev.Serial, forwardPort)
@@ -103,6 +136,9 @@ func Start(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, fmt.Errorf("init yamux client: %w", err)
 	}
 
+	tracker := metrics.NewTracker()
+
+	// Always expose the local unified SOCKS5+HTTP listener (useful in both modes).
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		_ = session.Close()
@@ -111,7 +147,20 @@ func Start(ctx context.Context, cfg Config) (*Engine, error) {
 		return nil, fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
 	}
 
+	var tunStk *tunstack.Stack
+	if mode == ModeTUN {
+		tunStk, err = tunstack.Start(session, tracker, cfg.TUNName, cfg.MTU)
+		if err != nil {
+			_ = ln.Close()
+			_ = session.Close()
+			client.RemoveForward(dev.Serial, forwardPort)
+			agentProc.Stop()
+			return nil, err
+		}
+	}
+
 	e := &Engine{
+		mode:        mode,
 		adbClient:   client,
 		device:      dev,
 		listenAddr:  ln.Addr().String(),
@@ -120,7 +169,8 @@ func Start(ctx context.Context, cfg Config) (*Engine, error) {
 		agentProc:   agentProc,
 		session:     session,
 		listener:    ln,
-		tracker:     metrics.NewTracker(),
+		tunStk:      tunStk,
+		tracker:     tracker,
 		closedCh:    make(chan struct{}),
 	}
 
@@ -130,14 +180,26 @@ func Start(ctx context.Context, cfg Config) (*Engine, error) {
 	return e, nil
 }
 
-func (e *Engine) Device() adb.Device { return e.device }
-func (e *Engine) ListenAddr() string { return e.listenAddr }
+func (e *Engine) Mode() Mode               { return e.mode }
+func (e *Engine) Device() adb.Device       { return e.device }
+func (e *Engine) ListenAddr() string       { return e.listenAddr }
 func (e *Engine) Metrics() *metrics.Tracker { return e.tracker }
-func (e *Engine) Closed() <-chan struct{} { return e.closedCh }
+func (e *Engine) Closed() <-chan struct{}  { return e.closedCh }
 
-// Close cleanly tears down the local listener, yamux session, ADB forward, and Android agent.
+// TUNInterface returns the OS virtual network interface name (e.g. "utun5" or "usbmode0") when in TUN mode.
+func (e *Engine) TUNInterface() string {
+	if e.tunStk == nil {
+		return ""
+	}
+	return e.tunStk.InterfaceName()
+}
+
+// Close cleanly tears down TUN routes/DNS first, then listener, yamux session, ADB forward, and agent.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
+		if e.tunStk != nil {
+			e.tunStk.Close()
+		}
 		if e.listener != nil {
 			_ = e.listener.Close()
 		}

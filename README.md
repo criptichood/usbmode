@@ -12,7 +12,7 @@ Unlike native Android USB tethering (which routes at the kernel level and bypass
 4. Multiplexes all desktop traffic over a single persistent USB/ADB stream using `yamux` — with instant auto-cleanup on unplug (`stdin` EOF).
 5. Exposes a local unified **SOCKS5 + HTTP/HTTPS CONNECT** endpoint (Phase 1a) and a dedicated **Virtual Network Interface / TUN** via `tun2socks` (Phase 1b) so all desktop apps work transparently without altering system proxy settings.
 
-## Build & Run (Phase 1a CLI)
+## Build & Run (Phase 1a + 1b CLI)
 
 ```bash
 # Build embedded Android ARM64/ARMv7 agent binaries + desktop CLI
@@ -21,10 +21,13 @@ make all
 # List connected Android USB devices (including active phone VPN status)
 ./bin/usbmode devices
 
-# Start the USB tunnel
-./bin/usbmode connect
+# Mode 1: Dedicated Virtual Network Card (TUN — all apps automatically use phone VPN, no System Proxy touched)
+sudo ./bin/usbmode connect --mode tun
+# In another terminal (no --proxy flag needed!):
+curl https://api.ipify.org
 
-# Verify your desktop traffic exits via your phone's VPN
+# Mode 2: Proxy-Only Mode (zero sudo required)
+./bin/usbmode connect --mode proxy
 curl --proxy socks5h://127.0.0.1:1080 https://api.ipify.org
 ```
 

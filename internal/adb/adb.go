@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,42 +34,73 @@ type Device struct {
 // Client wraps ADB operations for discovering devices and launching usbmode-agent.
 type Client struct {
 	BinaryPath string
+	userHome   string
 }
 
-// NewClient finds a usable adb binary on the host machine.
+func resolveRealUserHome() string {
+	if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && sudoUser != "root" {
+		if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
+			return u.HomeDir
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return home
+}
+
+// NewClient finds a usable adb binary on the host machine (including under sudo).
 func NewClient(explicitPath string) (*Client, error) {
+	realHome := resolveRealUserHome()
 	if explicitPath != "" {
 		if _, err := os.Stat(explicitPath); err != nil {
 			return nil, fmt.Errorf("adb binary not found at %s: %w", explicitPath, err)
 		}
-		return &Client{BinaryPath: explicitPath}, nil
+		return &Client{BinaryPath: explicitPath, userHome: realHome}, nil
 	}
 
 	if p, err := exec.LookPath("adb"); err == nil {
-		return &Client{BinaryPath: p}, nil
+		return &Client{BinaryPath: p, userHome: realHome}, nil
 	}
 
-	home, _ := os.UserHomeDir()
 	candidates := []string{
-		filepath.Join(home, ".local", "opt", "platform-tools", "adb"),
-		filepath.Join(home, "Library", "Android", "sdk", "platform-tools", "adb"),
-		filepath.Join(home, "Android", "Sdk", "platform-tools", "adb"),
+		filepath.Join(realHome, ".local", "opt", "platform-tools", "adb"),
+		filepath.Join(realHome, "Library", "Android", "sdk", "platform-tools", "adb"),
+		filepath.Join(realHome, "Android", "Sdk", "platform-tools", "adb"),
 		"/opt/homebrew/bin/adb",
 		"/usr/local/bin/adb",
 		"/usr/bin/adb",
 	}
 	for _, c := range candidates {
 		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return &Client{BinaryPath: c}, nil
+			return &Client{BinaryPath: c, userHome: realHome}, nil
 		}
 	}
 
 	return nil, errors.New("adb binary not found in PATH or standard platform-tools locations")
 }
 
+func (c *Client) adbEnv() []string {
+	env := os.Environ()
+	if c.userHome != "" {
+		// Preserve the invoking user's HOME & ADB RSA keys when running under sudo.
+		env = append(env, "HOME="+c.userHome, "ADB_VENDOR_KEYS="+filepath.Join(c.userHome, ".android"))
+	}
+	return env
+}
+
+func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
+	var cmd *exec.Cmd
+	if ctx != nil {
+		cmd = exec.CommandContext(ctx, c.BinaryPath, args...)
+	} else {
+		cmd = exec.Command(c.BinaryPath, args...)
+	}
+	cmd.Env = c.adbEnv()
+	return cmd
+}
+
 // ListDevices returns all devices visible to `adb devices -l`.
 func (c *Client) ListDevices(ctx context.Context) ([]Device, error) {
-	out, err := exec.CommandContext(ctx, c.BinaryPath, "devices", "-l").CombinedOutput()
+	out, err := c.command(ctx, "devices", "-l").CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("adb devices failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -194,7 +226,7 @@ func (p *AgentProcess) Stop() {
 
 // StartAgent launches usbmode-agent on the phone and waits until it signals USBMODE_AGENT_READY.
 func (c *Client) StartAgent(ctx context.Context, serial, socketName string) (*AgentProcess, error) {
-	cmd := exec.Command(c.BinaryPath, "-s", serial, "shell", protocol.AgentRemotePath, "--socket", socketName)
+	cmd := c.command(nil, "-s", serial, "shell", protocol.AgentRemotePath, "--socket", socketName)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -288,7 +320,7 @@ func (c *Client) RemoveForward(serial string, localPort int) {
 
 func (c *Client) runDevice(ctx context.Context, serial string, args ...string) (string, error) {
 	fullArgs := append([]string{"-s", serial}, args...)
-	out, err := exec.CommandContext(ctx, c.BinaryPath, fullArgs...).CombinedOutput()
+	out, err := c.command(ctx, fullArgs...).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("adb %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
