@@ -1,0 +1,40 @@
+# USBMode
+
+Cross-platform desktop application (**macOS & Linux first**, **Windows next**) to share an Android phone's internet connection — **including any active mobile VPN** — over USB without installing third-party Android apps like PdaNet+.
+
+## How It Works
+
+Unlike native Android USB tethering (which routes at the kernel level and bypasses Android's `VpnService`), **USBMode** uses a zero-APK `scrcpy`-style architecture:
+
+1. Detects your USB-connected Android device over ADB.
+2. Automatically pushes a tiny, self-contained static **`usbmode-agent`** binary (`arm64-v8a` / `armeabi-v7a`) to `/data/local/tmp` on the phone.
+3. Launches `usbmode-agent` over an isolated Linux abstract Unix socket (`@usbmode_<sid>`). Because `usbmode-agent` runs as UID `2000`, Android's policy routing automatically sends its outbound connections through your phone's active VPN (`tun0`) without touching Android's `VpnService`.
+4. Multiplexes all desktop traffic over a single persistent USB/ADB stream using `yamux` — with instant auto-cleanup on unplug (`stdin` EOF).
+5. Exposes a local unified **SOCKS5 + HTTP/HTTPS CONNECT** endpoint (Phase 1a) and a dedicated **Virtual Network Interface / TUN** via `tun2socks` (Phase 1b) so all desktop apps work transparently without altering system proxy settings.
+
+## Build & Run (Phase 1a CLI)
+
+```bash
+# Build embedded Android ARM64/ARMv7 agent binaries + desktop CLI
+make all
+
+# List connected Android USB devices (including active phone VPN status)
+./bin/usbmode devices
+
+# Start the USB tunnel
+./bin/usbmode connect
+
+# Verify your desktop traffic exits via your phone's VPN
+curl --proxy socks5h://127.0.0.1:1080 https://api.ipify.org
+```
+
+## Project Layout
+
+* `cmd/usbmode-agent/` — Static Android ARM64/ARMv7 agent (`@usbmode_<sid>`, `yamux`, SOCKS5 + HTTP CONNECT, Android-safe UDP/TCP DNS).
+* `cmd/usbmode-cli/` — Bare-bone CLI (`devices`, `connect`, live Rx/Tx speed meter).
+* `internal/adb/` — ADB discovery, ABI detection, SHA-256 cached agent push, lifecycle & port forwarding.
+* `internal/tunnel/` — Desktop `yamux` tunnel engine and byte-counted stream bridge.
+* `internal/proxy/` — Unified SOCKS5 + HTTP/HTTPS CONNECT handler.
+* `internal/metrics/` — Thread-safe atomic Rx/Tx byte counters and throughput sampling.
+* `internal/protocol/` — Shared session IDs, readiness markers, and `yamux` tuning.
+* `internal/agentbin/` — `//go:embed` wrapper for compiled Android agent binaries.

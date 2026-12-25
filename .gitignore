@@ -1,0 +1,14 @@
+# Built binaries
+bin/
+dist/
+internal/agentbin/bin/usbmode-agent-*
+
+# OS & Editor files
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Node / Tauri (Phase 2)
+node_modules/
+target/
