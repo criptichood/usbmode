@@ -2,9 +2,9 @@ GO ?= $(shell which go 2>/dev/null || echo "$(HOME)/.local/opt/go/bin/go")
 BIN_DIR := bin
 AGENT_EMBED_DIR := internal/agentbin/bin
 
-.PHONY: all agent cli clean test
+.PHONY: all agent cli daemon desktop-ui desktop-build clean test
 
-all: agent cli
+all: agent cli daemon
 
 agent:
 	@mkdir -p $(AGENT_EMBED_DIR)
@@ -16,6 +16,17 @@ cli: agent
 	@mkdir -p $(BIN_DIR)
 	$(GO) build -trimpath -o $(BIN_DIR)/usbmode ./cmd/usbmode-cli
 	@ls -lh $(BIN_DIR)/usbmode
+
+daemon: agent
+	@mkdir -p $(BIN_DIR)
+	$(GO) build -trimpath -o $(BIN_DIR)/usbmode-daemon ./cmd/usbmode-daemon
+	@ls -lh $(BIN_DIR)/usbmode-daemon
+
+desktop-ui:
+	cd apps/desktop && npm run build
+
+desktop-build: daemon
+	cd apps/desktop && PATH="$(HOME)/.cargo/bin:$(PATH)" npm run tauri build
 
 test:
 	$(GO) test ./...

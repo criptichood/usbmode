@@ -12,3 +12,4 @@ internal/agentbin/bin/usbmode-agent-*
 # Node / Tauri (Phase 2)
 node_modules/
 target/
+apps/desktop/src-tauri/gen/

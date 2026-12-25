@@ -33,11 +33,16 @@ curl --proxy socks5h://127.0.0.1:1080 https://api.ipify.org
 
 ## Project Layout
 
-* `cmd/usbmode-agent/` — Static Android ARM64/ARMv7 agent (`@usbmode_<sid>`, `yamux`, SOCKS5 + HTTP CONNECT, Android-safe UDP/TCP DNS).
-* `cmd/usbmode-cli/` — Bare-bone CLI (`devices`, `connect`, live Rx/Tx speed meter).
-* `internal/adb/` — ADB discovery, ABI detection, SHA-256 cached agent push, lifecycle & port forwarding.
+* `cmd/usbmode-agent/` — Static Android ARM64/ARMv7 agent (`@usbmode_<sid>`, `yamux`, 0-RTT TCP + framed UDP/DNS, SOCKS5 + HTTP CONNECT).
+* `cmd/usbmode-cli/` — Bare-bone CLI (`devices`, `connect --mode tun|proxy`, live Rx/Tx speed meter).
+* `cmd/usbmode-daemon/` — Headless control & real-time telemetry daemon (`127.0.0.1:47192`, JSON REST + 1s SSE stream).
+* `apps/desktop/` — Tauri v2 + React + TypeScript + Tailwind CSS desktop app & native macOS menu bar / system tray utility.
+* `internal/adb/` — ADB discovery, ABI detection, SHA-256 cached agent push, `sudo`-safe RSA key handling, lifecycle & port forwarding.
 * `internal/tunnel/` — Desktop `yamux` tunnel engine and byte-counted stream bridge.
-* `internal/proxy/` — Unified SOCKS5 + HTTP/HTTPS CONNECT handler.
+* `internal/tunstack/` — Embedded `tun2socks/v2` (`gVisor` TCP/IP stack) driving the virtual network card.
+* `internal/osnet/` — Cross-platform OS routing & DNS (`net_darwin.go` for macOS `utun` + `scutil`, `net_linux.go` for `/dev/net/tun` + `resolvectl`).
+* `internal/daemon/` — Daemon state machine, 60s throughput history, structured log ring buffer, and loopback HTTP/SSE API.
+* `internal/proxy/` — Unified Direct Stream (`0x01`), SOCKS5 (`0x05`), and HTTP/HTTPS CONNECT handler.
 * `internal/metrics/` — Thread-safe atomic Rx/Tx byte counters and throughput sampling.
-* `internal/protocol/` — Shared session IDs, readiness markers, and `yamux` tuning.
+* `internal/protocol/` — Shared session IDs, framing helpers, and `yamux` tuning.
 * `internal/agentbin/` — `//go:embed` wrapper for compiled Android agent binaries.
