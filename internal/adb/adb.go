@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/criptichood/usbmode/internal/protocol"
@@ -111,7 +112,7 @@ func (c *Client) adbEnv() []string {
 	return env
 }
 
-func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
+func (c *Client) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	var cmd *exec.Cmd
 	if ctx != nil {
 		cmd = exec.CommandContext(ctx, c.BinaryPath, args...)
@@ -119,12 +120,19 @@ func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
 		cmd = exec.Command(c.BinaryPath, args...)
 	}
 	cmd.Env = c.adbEnv()
-	return cmd
+	if err := applySubprocessSecurity(cmd); err != nil {
+		return nil, err
+	}
+	return cmd, nil
 }
 
 // ListDevices returns all devices visible to `adb devices -l`.
 func (c *Client) ListDevices(ctx context.Context) ([]Device, error) {
-	out, err := c.command(ctx, "devices", "-l").CombinedOutput()
+	cmd, err := c.command(ctx, "devices", "-l")
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, fmt.Errorf("adb devices failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -250,7 +258,10 @@ func (p *AgentProcess) Stop() {
 
 // StartAgent launches usbmode-agent on the phone and waits until it signals USBMODE_AGENT_READY.
 func (c *Client) StartAgent(ctx context.Context, serial, socketName string) (*AgentProcess, error) {
-	cmd := c.command(nil, "-s", serial, "shell", protocol.AgentRemotePath, "--socket", socketName)
+	cmd, err := c.command(nil, "-s", serial, "shell", protocol.AgentRemotePath, "--socket", socketName)
+	if err != nil {
+		return nil, err
+	}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -271,10 +282,12 @@ func (c *Client) StartAgent(ctx context.Context, serial, socketName string) (*Ag
 
 	done := make(chan error, 1)
 	readyCh := make(chan error, 1)
-	var errBuf bytes.Buffer
+	errBuf := &cappedBuffer{max: 32 * 1024}
+	stderrDone := make(chan struct{})
 
 	go func() {
-		_, _ = io.Copy(&errBuf, stderr)
+		defer close(stderrDone)
+		_, _ = io.Copy(errBuf, stderr)
 	}()
 
 	go func() {
@@ -287,6 +300,7 @@ func (c *Client) StartAgent(ctx context.Context, serial, socketName string) (*Ag
 				readyCh <- nil
 			}
 		}
+		<-stderrDone
 		waitErr := cmd.Wait()
 		if !signaled {
 			msg := strings.TrimSpace(errBuf.String())
@@ -322,6 +336,33 @@ func (c *Client) StartAgent(ctx context.Context, serial, socketName string) (*Ag
 	}
 }
 
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	// Always report full write so io.Copy continues draining stderr without blocking child.
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
 // ForwardAbstract maps a free loopback port on the host to localabstract:<socketName> on the phone.
 func (c *Client) ForwardAbstract(ctx context.Context, serial, socketName string) (int, error) {
 	out, err := c.runDevice(ctx, serial, "forward", "tcp:0", "localabstract:"+socketName)
@@ -344,7 +385,11 @@ func (c *Client) RemoveForward(serial string, localPort int) {
 
 func (c *Client) runDevice(ctx context.Context, serial string, args ...string) (string, error) {
 	fullArgs := append([]string{"-s", serial}, args...)
-	out, err := c.command(ctx, fullArgs...).CombinedOutput()
+	cmd, err := c.command(ctx, fullArgs...)
+	if err != nil {
+		return "", err
+	}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("adb %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}

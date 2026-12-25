@@ -3694,6 +3694,7 @@ dependencies = [
 name = "usbmode-desktop"
 version = "0.7.0"
 dependencies = [
+ "getrandom 0.3.4",
  "rfd",
  "serde",
  "serde_json",

@@ -266,6 +266,10 @@ func (e *Engine) bridgeConn(local net.Conn) {
 		copyCounted(local, stream, e.tracker.AddRx)
 		if tc, ok := local.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
+			// Bound half-open peer lifetime so local clients that never send FIN don't leak goroutines.
+			_ = local.SetReadDeadline(time.Now().Add(30 * time.Second))
+		} else {
+			_ = local.Close()
 		}
 	}()
 

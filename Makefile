@@ -29,15 +29,17 @@ desktop-build: all
 	cd apps/desktop && PATH="$(HOME)/.cargo/bin:$(PATH)" npm run tauri build
 
 install-macos: desktop-build
-	@pkill -f "USBMode.app" 2>/dev/null || true
-	@curl -sS -X POST http://127.0.0.1:47192/api/disconnect >/dev/null 2>&1 || true
-	@curl -sS -X POST http://127.0.0.1:47192/api/shutdown >/dev/null 2>&1 || true
+	@pkill -x "usbmode-desktop" 2>/dev/null || true
+	@pkill -x "usbmode-daemon" 2>/dev/null || true
+	@sleep 0.5
 	@rm -rf /Applications/USBMode.app
 	@cp -R apps/desktop/src-tauri/target/release/bundle/macos/USBMode.app /Applications/USBMode.app
 	@echo "Installed /Applications/USBMode.app (in sync with DMG bundle)."
 
 test:
-	$(GO) test ./...
+	$(GO) vet ./...
+	$(GO) test -race ./...
+	cd apps/desktop && npm run typecheck && npm test
 
 clean:
 	rm -rf $(BIN_DIR) $(AGENT_EMBED_DIR)/usbmode-agent-*

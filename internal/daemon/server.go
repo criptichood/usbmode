@@ -2,9 +2,14 @@ package daemon
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -13,13 +18,16 @@ import (
 type Server struct {
 	svc        *Service
 	httpServer *http.Server
+	authToken  string
 	onShutdown func()
 }
 
 // NewServer constructs an HTTP control server bound to loopback (e.g. 127.0.0.1:47192).
-func NewServer(addr string, svc *Service, onShutdown func()) *Server {
+// When authToken is non-empty, every non-OPTIONS request must present `Authorization: Bearer <authToken>`.
+func NewServer(addr string, svc *Service, authToken string, onShutdown func()) *Server {
 	s := &Server{
 		svc:        svc,
+		authToken:  strings.TrimSpace(authToken),
 		onShutdown: onShutdown,
 	}
 
@@ -45,6 +53,8 @@ func NewServer(addr string, svc *Service, onShutdown func()) *Server {
 		Addr:              addr,
 		Handler:           s.withLocalSecurity(mux),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 	return s
 }
@@ -59,9 +69,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.httpServer.Shutdown(ctx)
 }
 
-// withLocalSecurity enforces strict Origin checks so only Tauri/local dev UI can talk to the daemon.
+// withLocalSecurity enforces strict Host, Origin, per-session bearer token,
+// and Content-Type checks so neither browser tabs nor rogue local processes can hijack the daemon.
 func (s *Server) withLocalSecurity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 1. Block DNS rebinding via strict Host validation.
+		if !isAllowedLocalHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+
+		// 2. Strict parsed Origin validation (no prefix-matching bypasses).
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			if !isAllowedLocalOrigin(origin) {
@@ -71,7 +89,7 @@ func (s *Server) withLocalSecurity(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-USBMode-Client")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-USBMode-Client")
 		}
 
 		if r.Method == http.MethodOptions {
@@ -79,26 +97,87 @@ func (s *Server) withLocalSecurity(next http.Handler) http.Handler {
 			return
 		}
 
+		// 3. Per-session bearer token check (blocks unprivileged local process hijacking).
+		if s.authToken != "" {
+			auth := r.Header.Get("Authorization")
+			const prefix = "Bearer "
+			if !strings.HasPrefix(auth, prefix) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			provided := auth[len(prefix):]
+			if subtle.ConstantTimeCompare([]byte(provided), []byte(s.authToken)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
+
+		// 4. Enforce Content-Type on JSON POST endpoints to block simple-request CSRF.
+		if r.Method == http.MethodPost && r.URL.Path != "/api/files/upload" && r.ContentLength > 0 {
+			ct := r.Header.Get("Content-Type")
+			mediaType, _, err := mime.ParseMediaType(ct)
+			if err != nil || mediaType != "application/json" {
+				http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+				return
+			}
+		}
+
 		next.ServeHTTP(w, r)
 	})
 }
 
-func isAllowedLocalOrigin(origin string) bool {
-	allowedPrefixes := []string{
-		"tauri://localhost",
-		"https://tauri.localhost",
-		"http://tauri.localhost",
-		"http://localhost:",
-		"http://127.0.0.1:",
-		"http://localhost",
-		"http://127.0.0.1",
+func isAllowedLocalHost(hostHeader string) bool {
+	if hostHeader == "" {
+		return false
 	}
-	for _, p := range allowedPrefixes {
-		if origin == p || strings.HasPrefix(origin, p) {
+	host := hostHeader
+	if strings.Contains(hostHeader, ":") {
+		h, portStr, err := net.SplitHostPort(hostHeader)
+		if err != nil {
+			return false
+		}
+		p, err := strconv.Atoi(portStr)
+		if err != nil || p < 1 || p > 65535 {
+			return false
+		}
+		host = h
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+func isAllowedLocalOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+
+	switch scheme {
+	case "tauri":
+		return host == "localhost" && port == ""
+	case "https":
+		return host == "tauri.localhost" && port == ""
+	case "http":
+		if host == "tauri.localhost" && port == "" {
 			return true
 		}
+		if host == "localhost" || host == "127.0.0.1" {
+			if port == "" {
+				return true
+			}
+			p, err := strconv.Atoi(port)
+			return err == nil && p >= 1 && p <= 65535
+		}
+		return false
+	default:
+		return false
 	}
-	return false
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -144,6 +223,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	var req ConnectRequest
 	if r.Body != nil && r.ContentLength != 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
 			return
@@ -177,6 +257,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		AutoReconnect *bool `json:"auto_reconnect"`
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON settings body"})
 		return
@@ -203,16 +284,21 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	defer unsub()
 
 	ctx := r.Context()
+	done := s.svc.Done()
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-done:
 			return
 		case snap := <-ch:
 			payload, err := json.Marshal(snap)
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "event: status\ndata: %s\n\n", payload)
+			if _, err := fmt.Fprintf(w, "event: status\ndata: %s\n\n", payload); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"regexp"
 	"runtime"
+	"strconv"
 	"sync"
 	"time"
 
@@ -17,9 +20,10 @@ import (
 )
 
 const (
-	DaemonVersion = protocol.Version
-	maxHistoryPts = 60
-	maxLogEntries = 200
+	DaemonVersion  = protocol.Version
+	maxHistoryPts  = 60
+	maxLogEntries  = 200
+	maxSubscribers = 16
 )
 
 // ConnectionState represents the current lifecycle state of the USBMode tunnel.
@@ -81,7 +85,11 @@ type ConnectRequest struct {
 
 // Service owns the tunnel Engine lifecycle, device polling, rolling speed history, and logs.
 type Service struct {
-	adbPath string
+	adbPath  string
+	elevated bool
+
+	adbMu     sync.Mutex
+	adbClient *adb.Client
 
 	mu             sync.RWMutex
 	state          ConnectionState
@@ -90,33 +98,44 @@ type Service struct {
 	wantReconnect  bool
 	lastConnectReq ConnectRequest
 	engine         *tunnel.Engine
-	connectedAt time.Time
-	lastError   string
-	lastMetrics metrics.Snapshot
-	history     []SpeedPoint
-	devices     []adb.Device
-	logs        []LogEntry
-	nextLogID   uint64
+	connectCancel  context.CancelFunc
+	closed         bool
+	connectedAt    time.Time
+	lastError      string
+	lastMetrics    metrics.Snapshot
+	history        []SpeedPoint
+	devices        []adb.Device
+	logs           []LogEntry
+	nextLogID      uint64
 
 	subMu       sync.Mutex
 	subscribers map[chan StatusSnapshot]struct{}
 
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	stopCh     chan struct{}
+	closeOnce  sync.Once
+	closedDone chan struct{}
+	wg         sync.WaitGroup
 }
 
 // NewService creates a new USBMode daemon controller and starts background device/telemetry loops.
 func NewService(adbPath string) *Service {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Service{
 		adbPath:       adbPath,
+		elevated:      osnet.CheckPrivileges() == nil,
 		state:         StateDisconnected,
 		mode:          tunnel.ModeTUN,
 		autoReconnect: true,
 		history:       make([]SpeedPoint, 0, maxHistoryPts),
-		devices:     []adb.Device{},
-		logs:        make([]LogEntry, 0, maxLogEntries),
-		subscribers: make(map[chan StatusSnapshot]struct{}),
-		stopCh:      make(chan struct{}),
+		devices:       []adb.Device{},
+		logs:          make([]LogEntry, 0, maxLogEntries),
+		subscribers:   make(map[chan StatusSnapshot]struct{}),
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
+		stopCh:        make(chan struct{}),
+		closedDone:    make(chan struct{}),
 	}
 
 	s.addLog("info", fmt.Sprintf("usbmode-daemon %s started (os=%s/%s elevated=%v)", DaemonVersion, runtime.GOOS, runtime.GOARCH, s.isElevated()))
@@ -130,19 +149,76 @@ func NewService(adbPath string) *Service {
 }
 
 func (s *Service) isElevated() bool {
-	return osnet.CheckPrivileges() == nil
+	return s.elevated
+}
+
+func (s *Service) getADBClient() (*adb.Client, error) {
+	s.adbMu.Lock()
+	defer s.adbMu.Unlock()
+	if s.adbClient != nil {
+		return s.adbClient, nil
+	}
+	client, err := adb.NewClient(s.adbPath)
+	if err != nil {
+		return nil, err
+	}
+	s.adbClient = client
+	return client, nil
+}
+
+// Done returns a channel closed when the service begins shutting down.
+func (s *Service) Done() <-chan struct{} {
+	return s.stopCh
 }
 
 // Close shuts down any active tunnel and stops background goroutines cleanly.
+// Safe to call concurrently; all callers wait until teardown completes.
 func (s *Service) Close() {
-	select {
-	case <-s.stopCh:
-		return
-	default:
+	s.closeOnce.Do(func() {
+		defer close(s.closedDone)
+		s.mu.Lock()
+		s.closed = true
+		cancelConnect := s.connectCancel
+		s.mu.Unlock()
+		if cancelConnect != nil {
+			cancelConnect()
+		}
+		s.baseCancel()
 		close(s.stopCh)
+		_ = s.Disconnect()
+		s.wg.Wait()
+	})
+	<-s.closedDone
+}
+
+var validTUNNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,14}$`)
+
+// ValidateConnectRequest enforces loopback-only proxy binding and safe TUN/MTU parameters.
+func ValidateConnectRequest(req ConnectRequest) error {
+	if req.Mode != "" && req.Mode != tunnel.ModeTUN && req.Mode != tunnel.ModeProxy {
+		return fmt.Errorf("invalid tunnel mode %q (must be %q or %q)", req.Mode, tunnel.ModeTUN, tunnel.ModeProxy)
 	}
-	_ = s.Disconnect()
-	s.wg.Wait()
+	if req.ListenAddr != "" {
+		host, portStr, err := net.SplitHostPort(req.ListenAddr)
+		if err != nil {
+			return fmt.Errorf("invalid listen_addr %q: %w", req.ListenAddr, err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid listen_addr port %q", portStr)
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("listen_addr %q must bind to a loopback IP (127.0.0.1 or ::1)", req.ListenAddr)
+		}
+	}
+	if req.MTU != 0 && (req.MTU < 576 || req.MTU > 9000) {
+		return fmt.Errorf("invalid mtu %d (must be between 576 and 9000)", req.MTU)
+	}
+	if req.TUNName != "" && !validTUNNameRe.MatchString(req.TUNName) {
+		return fmt.Errorf("invalid tun_name %q", req.TUNName)
+	}
+	return nil
 }
 
 // Connect establishes a new USBMode tunnel (TUN or Proxy) to the selected Android device.
@@ -157,11 +233,23 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 	if req.ListenAddr == "" {
 		req.ListenAddr = protocol.DefaultListenAddr
 	}
+	if err := ValidateConnectRequest(req); err != nil {
+		return s.Status(), err
+	}
+
+	startCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 
 	s.mu.Lock()
+	if s.closed {
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+		cancel()
+		return snap, errors.New("daemon is shutting down")
+	}
 	if s.state == StateConnected || s.state == StateConnecting {
 		snap := s.snapshotLocked()
 		s.mu.Unlock()
+		cancel()
 		return snap, errors.New("tunnel is already active or connecting")
 	}
 	s.state = StateConnecting
@@ -170,13 +258,18 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 	s.wantReconnect = false
 	s.lastError = ""
 	s.history = s.history[:0]
+	s.connectCancel = cancel
 	s.mu.Unlock()
+
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		s.connectCancel = nil
+		s.mu.Unlock()
+	}()
 
 	s.addLog("info", fmt.Sprintf("Connecting in %s mode (serial=%q)...", req.Mode, req.Serial))
 	s.broadcast()
-
-	startCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
 
 	eng, err := tunnel.Start(startCtx, tunnel.Config{
 		Mode:       req.Mode,
@@ -188,17 +281,32 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 	})
 	if err != nil {
 		s.mu.Lock()
-		s.state = StateError
-		s.lastError = err.Error()
+		if s.state == StateConnecting {
+			if errors.Is(err, context.Canceled) {
+				s.state = StateDisconnected
+				s.lastError = ""
+			} else {
+				s.state = StateError
+				s.lastError = err.Error()
+			}
+		}
 		snap := s.snapshotLocked()
 		s.mu.Unlock()
-		s.addLog("error", fmt.Sprintf("Connect failed: %v", err))
+		if !errors.Is(err, context.Canceled) {
+			s.addLog("error", fmt.Sprintf("Connect failed: %v", err))
+		}
 		s.broadcast()
 		return snap, err
 	}
 
 	dev := eng.Device()
 	s.mu.Lock()
+	if s.closed || s.state != StateConnecting {
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+		eng.Close()
+		return snap, errors.New("connection cancelled during startup")
+	}
 	s.engine = eng
 	s.state = StateConnected
 	s.mode = eng.Mode()
@@ -252,18 +360,25 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 func (s *Service) Disconnect() error {
 	s.mu.Lock()
 	s.wantReconnect = false
+	cancelConnect := s.connectCancel
 	eng := s.engine
 	if eng == nil {
-		if s.state == StateError {
+		if s.state == StateError || s.state == StateConnecting {
 			s.state = StateDisconnected
 			s.lastError = ""
 		}
 		s.mu.Unlock()
+		if cancelConnect != nil {
+			cancelConnect()
+		}
 		s.broadcast()
 		return nil
 	}
 	s.state = StateDisconnecting
 	s.mu.Unlock()
+	if cancelConnect != nil {
+		cancelConnect()
+	}
 
 	s.addLog("info", "Disconnecting USBMode tunnel and restoring network routes...")
 	s.broadcast()
@@ -336,12 +451,19 @@ func (s *Service) Logs() []LogEntry {
 // Subscribe registers a listener channel for real-time status & telemetry snapshots.
 func (s *Service) Subscribe() (<-chan StatusSnapshot, func()) {
 	ch := make(chan StatusSnapshot, 8)
+	// Enqueue initial snapshot BEFORE registering so concurrent broadcasts cannot fill & deadlock ch.
+	ch <- s.Status()
+
 	s.subMu.Lock()
+	if len(s.subscribers) >= maxSubscribers {
+		// Evict one existing stale slot if cap reached, or skip registration gracefully.
+		for old := range s.subscribers {
+			delete(s.subscribers, old)
+			break
+		}
+	}
 	s.subscribers[ch] = struct{}{}
 	s.subMu.Unlock()
-
-	// Send initial snapshot immediately.
-	ch <- s.Status()
 
 	unsubscribe := func() {
 		s.subMu.Lock()
@@ -376,7 +498,8 @@ func (s *Service) telemetryLoop() {
 		case <-ticker.C:
 			s.mu.Lock()
 			eng := s.engine
-			if eng != nil && s.state == StateConnected {
+			connected := eng != nil && s.state == StateConnected
+			if connected {
 				snap := eng.Metrics().Sample()
 				s.lastMetrics = snap
 				pt := SpeedPoint{
@@ -393,7 +516,9 @@ func (s *Service) telemetryLoop() {
 				}
 			}
 			s.mu.Unlock()
-			s.broadcast()
+			if connected {
+				s.broadcast()
+			}
 		}
 	}
 }
@@ -437,10 +562,10 @@ func (s *Service) maybeAutoReconnect() {
 	}
 
 	s.addLog("info", "USB device re-detected — auto-reconnecting tunnel...")
-	if _, err := s.Connect(context.Background(), req); err != nil {
+	if _, err := s.Connect(s.baseCtx, req); err != nil {
 		// Keep wantReconnect true so subsequent polls can retry once the device settles.
 		s.mu.Lock()
-		if s.autoReconnect {
+		if s.autoReconnect && !s.closed {
 			s.wantReconnect = true
 		}
 		s.mu.Unlock()
@@ -448,11 +573,11 @@ func (s *Service) maybeAutoReconnect() {
 }
 
 func (s *Service) refreshDevices() bool {
-	client, err := adb.NewClient(s.adbPath)
+	client, err := s.getADBClient()
 	if err != nil {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(s.baseCtx, 4*time.Second)
 	defer cancel()
 
 	list, err := client.ListDevices(ctx)

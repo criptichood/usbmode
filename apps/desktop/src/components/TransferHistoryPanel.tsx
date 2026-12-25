@@ -90,7 +90,11 @@ export function TransferHistoryPanel({
                   {isDownload && item.toPath && isTauriRuntime() && (
                     <button
                       type="button"
-                      onClick={() => void revealInFinder(item.toPath)}
+                      onClick={() => {
+                        void revealInFinder(item.toPath).catch(() => {
+                          // File may have been moved or deleted since transfer
+                        });
+                      }}
                       className="subtle-surface hover:text-emerald-400 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-semibold transition-colors"
                       title="Show file location"
                     >

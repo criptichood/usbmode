@@ -1,6 +1,11 @@
 package adb
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
 
 func TestSanitizeRemotePath(t *testing.T) {
 	valid := map[string]string{
@@ -25,12 +30,54 @@ func TestSanitizeRemotePath(t *testing.T) {
 		"/data/local/tmp",
 		"/storage/self",
 		"/storage/emulated",
+		"/storage/knox-emulated/0",
 		"/sdcard/../../etc/hosts",
+		"../../etc/passwd",
+		"Download/../../etc/passwd",
+		`/sdcard/..\evil.txt`,
 		"/sdcard/bad\nname",
 	}
 	for _, input := range invalid {
 		if got, err := SanitizeRemotePath(input); err == nil {
 			t.Fatalf("expected error for %q, got %q", input, got)
+		}
+	}
+}
+
+func TestValidateLocalFilenameAndHostPath(t *testing.T) {
+	badNames := []string{"", ".", "..", `..\evil.exe`, "a/b.txt", "CON", "NUL.txt", "COM1", "bad\nfile"}
+	for _, name := range badNames {
+		if err := validateLocalFilename(name); err == nil {
+			t.Fatalf("expected error for unsafe filename %q", name)
+		}
+	}
+	if err := validateLocalFilename("report (1).pdf"); err != nil {
+		t.Fatalf("unexpected error for valid filename: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	okPath := filepath.Join(tmpDir, "test.pdf")
+	if _, err := ValidateLocalHostPath(okPath); err != nil {
+		t.Fatalf("expected temp path %q to be allowed: %v", okPath, err)
+	}
+
+	if _, err := ValidateLocalHostPath("relative/file.txt"); err == nil {
+		t.Fatalf("expected error for relative local path")
+	}
+	if _, err := ValidateLocalHostPath(`\\attacker\share\file.txt`); err == nil {
+		t.Fatalf("expected error for UNC path")
+	}
+
+	if runtime.GOOS != "windows" {
+		if _, err := ValidateLocalHostPath("/etc/passwd"); err == nil {
+			t.Fatalf("expected error for protected /etc/passwd")
+		}
+		// Symlink escaping from temp dir into /etc must also be rejected.
+		link := filepath.Join(tmpDir, "etc-link")
+		if err := os.Symlink("/etc", link); err == nil {
+			if _, err := ValidateLocalHostPath(filepath.Join(link, "hosts")); err == nil {
+				t.Fatalf("expected error for symlink pointing into /etc")
+			}
 		}
 	}
 }

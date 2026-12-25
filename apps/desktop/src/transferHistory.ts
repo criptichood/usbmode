@@ -14,12 +14,31 @@ export interface TransferHistoryEntry {
 const HISTORY_KEY = 'usbmode.transferHistory.v1';
 const MAX_HISTORY_ITEMS = 200;
 
+function isValidHistoryEntry(item: unknown): item is TransferHistoryEntry {
+  if (!item || typeof item !== 'object') return false;
+  const e = item as Record<string, unknown>;
+  return (
+    typeof e.id === 'string' &&
+    (e.direction === 'download' || e.direction === 'upload') &&
+    typeof e.name === 'string' &&
+    typeof e.fromPath === 'string' &&
+    typeof e.toPath === 'string' &&
+    typeof e.sizeBytes === 'number' &&
+    Number.isFinite(e.sizeBytes) &&
+    typeof e.bytesPerSec === 'number' &&
+    Number.isFinite(e.bytesPerSec) &&
+    typeof e.timestamp === 'number' &&
+    Number.isFinite(e.timestamp)
+  );
+}
+
 export function loadTransferHistory(): TransferHistoryEntry[] {
   try {
     const raw = localStorage.getItem(HISTORY_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(isValidHistoryEntry).slice(0, MAX_HISTORY_ITEMS);
   } catch {
     return [];
   }

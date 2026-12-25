@@ -6,9 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,44 +21,104 @@ import (
 
 const defaultDaemonAddr = "127.0.0.1:47192"
 
+func validateLoopbackAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid --addr %q: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("invalid --addr port %q", portStr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("--addr %q must bind strictly to a loopback IP (127.0.0.1 or ::1)", addr)
+	}
+	return nil
+}
+
 func main() {
 	addr := flag.String("addr", defaultDaemonAddr, "loopback HTTP/SSE control API bind address")
 	adbPath := flag.String("adb", "", "optional explicit path to adb binary")
+	tokenFile := flag.String("token-file", "", "path to file containing per-session API bearer token")
+	logFile := flag.String("log-file", "", "optional path for daemon log file (opened with O_NOFOLLOW 0600)")
+	parentPID := flag.Int("parent-pid", 0, "optional desktop parent PID to watch; auto-exits when parent terminates")
+	allowUnauth := flag.Bool("allow-unauthenticated", false, "disable bearer token requirement (local CLI debugging only)")
 	flag.Parse()
 
+	if *logFile != "" {
+		f, err := openSafeLogFile(*logFile)
+		if err != nil {
+			log.Fatalf("cannot open log file: %v", err)
+		}
+		defer f.Close()
+		log.SetOutput(f)
+	}
+
 	log.SetPrefix("[usbmode-daemon] ")
+
+	if err := validateLoopbackAddr(*addr); err != nil {
+		log.Fatalf("%v", err)
+	}
+
+	var authToken string
+	if strings.TrimSpace(*tokenFile) != "" {
+		raw, err := os.ReadFile(strings.TrimSpace(*tokenFile))
+		if err != nil {
+			log.Fatalf("failed to read --token-file: %v", err)
+		}
+		authToken = strings.TrimSpace(string(raw))
+		if len(authToken) < 32 {
+			log.Fatalf("invalid --token-file: bearer token must be at least 32 characters")
+		}
+	} else if !*allowUnauth {
+		log.Fatalf("refusing to start without --token-file (pass --allow-unauthenticated only for local CLI debugging)")
+	}
 
 	svc := daemon.NewService(*adbPath)
 	defer svc.Close()
 
 	stopCh := make(chan struct{})
-	var srv *daemon.Server
-	srv = daemon.NewServer(*addr, svc, func() {
-		select {
-		case <-stopCh:
-		default:
+	var stopOnce sync.Once
+	triggerStop := func() {
+		stopOnce.Do(func() {
 			close(stopCh)
-		}
-	})
+		})
+	}
+	srv := daemon.NewServer(*addr, svc, authToken, triggerStop)
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		select {
 		case sig := <-sigCh:
 			log.Printf("received signal %v; shutting down cleanly...", sig)
 		case <-stopCh:
 			log.Println("shutdown requested via IPC; shutting down cleanly...")
 		}
+		// Close service first so active SSE streams unblock immediately and TUN routes tear down.
+		svc.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = srv.Shutdown(ctx)
 		cancel()
-		svc.Close()
 	}()
+
+	if *parentPID > 0 {
+		go watchParentPID(*parentPID, stopCh, func() {
+			log.Printf("desktop parent process (pid=%d) exited; shutting down cleanly...", *parentPID)
+			triggerStop()
+		})
+	}
 
 	fmt.Printf("USBMode daemon %s listening on http://%s\n", daemon.DaemonVersion, *addr)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		triggerStop()
+		<-shutdownDone
 		log.Fatalf("daemon server error: %v", err)
 	}
+	triggerStop()
+	<-shutdownDone
 }

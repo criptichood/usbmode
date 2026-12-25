@@ -133,9 +133,11 @@ func (h *yamuxTransportHandler) serveTCP(conn adapter.TCPConn) {
 	}
 	defer stream.Close()
 
+	_ = stream.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err := protocol.WriteStreamHeader(stream, protocol.CmdTCP, dstHost, dstPort); err != nil {
 		return
 	}
+	_ = stream.SetWriteDeadline(time.Time{})
 
 	var status [1]byte
 	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
@@ -163,6 +165,9 @@ func (h *yamuxTransportHandler) serveTCP(conn adapter.TCPConn) {
 		copyCounted(conn, stream, h.tracker.AddRx)
 		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
+			_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		} else {
+			_ = conn.Close()
 		}
 	}()
 
@@ -216,6 +221,8 @@ func (h *yamuxTransportHandler) serveUDP(conn adapter.UDPConn) {
 				return
 			}
 			if err := protocol.WriteUDPFrame(stream, buf[:n]); err != nil {
+				_ = stream.Close()
+				_ = conn.Close()
 				return
 			}
 			h.tracker.AddTx(uint64(n))
@@ -235,6 +242,8 @@ func (h *yamuxTransportHandler) serveUDP(conn adapter.UDPConn) {
 				return
 			}
 			if _, err := conn.Write(pkt); err != nil {
+				_ = conn.Close()
+				_ = stream.Close()
 				return
 			}
 			h.tracker.AddRx(uint64(len(pkt)))

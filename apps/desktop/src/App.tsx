@@ -10,24 +10,29 @@ import {
   Loader2,
   Network,
   Power,
+  RotateCcw,
   Shield,
   Wifi,
+  X,
 } from 'lucide-react';
 import {
-  DAEMON_URL,
   connectTunnel,
   disconnectTunnel,
   elevateDaemon,
   ensureDaemonRunning,
   fetchLogs,
   fetchStatus,
+  isTauriRuntime,
   refreshDevices,
+  resetDaemon,
   setAutoReconnect,
   setTrayStatus,
+  subscribeDaemonEvents,
 } from './api';
 import { DeviceCard } from './components/DeviceCard';
 import { FileTransferPanel } from './components/FileTransferPanel';
 import { LogDrawer, type LogTab } from './components/LogDrawer';
+import { PanelErrorBoundary } from './components/PanelErrorBoundary';
 import { SpeedChart } from './components/SpeedChart';
 import { formatBytes, formatRate, formatUptime } from './format';
 import type { LogEntry, StatusSnapshot, TunnelMode } from './types';
@@ -40,6 +45,7 @@ export default function App() {
   const [selectedMode, setSelectedMode] = useState<TunnelMode>('tun');
   const [selectedSerial, setSelectedSerial] = useState('');
   const [busy, setBusy] = useState(false);
+  const [resettingDaemon, setResettingDaemon] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedError, setCopiedError] = useState(false);
@@ -47,7 +53,8 @@ export default function App() {
   const [logTab, setLogTab] = useState<LogTab>('connection');
   const [activeView, setActiveView] = useState<'tether' | 'files'>('tether');
 
-  const eventSourceRef = useRef<EventSource | null>(null);
+  const stopEventsRef = useRef<(() => void) | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nextClientErrId = useRef(1_000_000);
 
   const recordClientError = useCallback((message: string) => {
@@ -74,32 +81,25 @@ export default function App() {
   }, []);
 
   const subscribeToDaemon = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
+    if (stopEventsRef.current) {
+      stopEventsRef.current();
+      stopEventsRef.current = null;
     }
 
-    const es = new EventSource(`${DAEMON_URL}/api/events`);
-    eventSourceRef.current = es;
-
-    es.addEventListener('status', (ev) => {
-      try {
-        const snap: StatusSnapshot = JSON.parse((ev as MessageEvent).data);
+    stopEventsRef.current = subscribeDaemonEvents(
+      (snap) => {
         setStatus(snap);
         setDaemonOffline(false);
         if (snap.state === 'connected') {
-          void setTrayStatus(`↓ ${formatRate(snap.metrics.rx_bytes_per_sec)}`);
+          void setTrayStatus(`↓ ${formatRate(snap.metrics?.rx_bytes_per_sec ?? 0)}`);
         } else {
           void setTrayStatus('');
         }
-      } catch {
-        // Ignore malformed frame
+      },
+      () => {
+        setDaemonOffline(true);
       }
-    });
-
-    es.onerror = () => {
-      setDaemonOffline(true);
-    };
+    );
   }, []);
 
   useEffect(() => {
@@ -127,7 +127,9 @@ export default function App() {
 
     return () => {
       cancelled = true;
-      eventSourceRef.current?.close();
+      stopEventsRef.current?.();
+      stopEventsRef.current = null;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, [loadLogs, subscribeToDaemon]);
 
@@ -144,9 +146,21 @@ export default function App() {
   const devices = Array.isArray(status?.devices) ? status.devices : [];
   const history = Array.isArray(status?.history) ? status.history : [];
 
-  const readyDevice =
+  const matchedReadyDevice =
     devices.find((d) => d.serial === selectedSerial && d.state === 'device') ||
     devices.find((d) => d.state === 'device');
+
+  // Stabilize device identity across 1 Hz SSE ticks so FileTransferPanel doesn't churn effects.
+  const readyDevice = useMemo(
+    () => matchedReadyDevice,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      matchedReadyDevice?.serial,
+      matchedReadyDevice?.state,
+      matchedReadyDevice?.model,
+      matchedReadyDevice?.vpn_active,
+    ]
+  );
 
   const handleToggleConnection = async () => {
     setActionError(null);
@@ -156,14 +170,13 @@ export default function App() {
         await disconnectTunnel();
         await setTrayStatus('');
       } else {
-        if (daemonOffline) {
-          await ensureDaemonRunning();
-        }
-
-        // If Virtual Network Card (TUN) mode is chosen and daemon is not elevated yet,
-        // trigger native OS administrator authorization (macOS Touch ID / password or Linux pkexec).
-        if (selectedMode === 'tun' && !status?.elevated) {
+        // In Virtual NIC (TUN) mode, go straight to elevateDaemon when not elevated or daemon is offline
+        // so any stale root daemon on :47192 is replaced cleanly inside the single OS admin prompt.
+        if (selectedMode === 'tun' && (!status?.elevated || daemonOffline)) {
           await elevateDaemon();
+          subscribeToDaemon();
+        } else if (daemonOffline) {
+          await ensureDaemonRunning();
           subscribeToDaemon();
         }
 
@@ -175,6 +188,25 @@ export default function App() {
       await loadLogs();
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleResetDaemon = async () => {
+    setResettingDaemon(true);
+    setActionError(null);
+    try {
+      await resetDaemon();
+      subscribeToDaemon();
+      const snap = await fetchStatus();
+      setStatus(snap);
+      setDaemonOffline(false);
+      await loadLogs();
+    } catch (err) {
+      recordClientError(
+        typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to restart daemon'
+      );
+    } finally {
+      setResettingDaemon(false);
     }
   };
 
@@ -191,7 +223,13 @@ export default function App() {
       setStatus(snap);
       setDaemonOffline(false);
     } catch (err) {
-      recordClientError(err instanceof Error ? err.message : 'Unable to reach usbmode-daemon');
+      recordClientError(
+        typeof err === 'string'
+          ? err
+          : err instanceof Error
+            ? err.message
+            : 'Unable to reach usbmode-daemon'
+      );
     } finally {
       setRefreshing(false);
     }
@@ -218,7 +256,8 @@ export default function App() {
     try {
       await navigator.clipboard.writeText(activeErrorText);
       setCopiedError(true);
-      setTimeout(() => setCopiedError(false), 1600);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedError(false), 1600);
     } catch {
       // Ignore clipboard failure
     }
@@ -234,11 +273,11 @@ export default function App() {
     }
   };
 
-  const rxBps = status?.metrics.rx_bytes_per_sec ?? 0;
-  const txBps = status?.metrics.tx_bytes_per_sec ?? 0;
-  const rxTotal = status?.metrics.bytes_rx_total ?? 0;
-  const txTotal = status?.metrics.bytes_tx_total ?? 0;
-  const activeStreams = status?.metrics.active_streams ?? 0;
+  const rxBps = status?.metrics?.rx_bytes_per_sec ?? 0;
+  const txBps = status?.metrics?.tx_bytes_per_sec ?? 0;
+  const rxTotal = status?.metrics?.bytes_rx_total ?? 0;
+  const txTotal = status?.metrics?.bytes_tx_total ?? 0;
+  const activeStreams = status?.metrics?.active_streams ?? 0;
 
   return (
     <div className="mx-auto flex min-h-full max-w-md flex-col gap-3.5 p-4">
@@ -266,27 +305,44 @@ export default function App() {
               TUN Ready
             </span>
           )}
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
-              daemonOffline
-                ? 'bg-rose-500/15 text-rose-500'
-                : isConnected
-                  ? 'bg-emerald-500/15 text-emerald-500'
-                  : 'subtle-surface text-muted'
-            }`}
-          >
+          {daemonOffline && isTauriRuntime() ? (
+            <button
+              type="button"
+              disabled={resettingDaemon}
+              onClick={() => void handleResetDaemon()}
+              title="Stop any stale USBMode daemon occupying port 47192 and start a fresh one"
+              className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/15 px-2.5 py-1 text-xs font-semibold text-rose-500 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+            >
+              {resettingDaemon ? (
+                <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              ) : (
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+              )}
+              {resettingDaemon ? 'Restarting...' : 'Restart Daemon'}
+            </button>
+          ) : (
             <span
-              className={`h-2 w-2 rounded-full ${
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
                 daemonOffline
-                  ? 'bg-rose-500'
+                  ? 'bg-rose-500/15 text-rose-500'
                   : isConnected
-                    ? 'bg-emerald-500 animate-pulse'
-                    : 'bg-slate-400'
+                    ? 'bg-emerald-500/15 text-emerald-500'
+                    : 'subtle-surface text-muted'
               }`}
-              aria-hidden="true"
-            />
-            {daemonOffline ? 'Daemon Off' : isConnected ? 'Connected' : 'Disconnected'}
-          </span>
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  daemonOffline
+                    ? 'bg-rose-500'
+                    : isConnected
+                      ? 'bg-emerald-500 animate-pulse'
+                      : 'bg-slate-400'
+                }`}
+                aria-hidden="true"
+              />
+              {daemonOffline ? 'Daemon Off' : isConnected ? 'Connected' : 'Disconnected'}
+            </span>
+          )}
         </div>
       </header>
 
@@ -329,36 +385,72 @@ export default function App() {
         {activeErrorText && (
           <div
             role="alert"
-            className="flex items-start justify-between gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-400"
+            className="flex flex-col gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-400"
           >
-            <p className="select-text break-words font-mono leading-relaxed">{activeErrorText}</p>
-            <button
-              type="button"
-              onClick={handleCopyError}
-              className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-300 transition-colors hover:bg-rose-500/20"
-              aria-label="Copy error message"
-            >
-              {copiedError ? (
-                <>
-                  <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
-                  Copied
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3 w-3" aria-hidden="true" />
-                  Copy
-                </>
+            <div className="flex items-start justify-between gap-2.5">
+              <p className="select-text break-words font-mono leading-relaxed">{activeErrorText}</p>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleCopyError}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
+                  aria-label="Copy error message"
+                >
+                  {copiedError ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" aria-hidden="true" />
+                      Copy
+                    </>
+                  )}
+                </button>
+                {actionError && (
+                  <button
+                    type="button"
+                    onClick={() => setActionError(null)}
+                    className="rounded-lg p-1 text-rose-500/80 transition-colors hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-300"
+                    aria-label="Dismiss error"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {isTauriRuntime() &&
+              (daemonOffline ||
+                activeErrorText.includes('47192') ||
+                activeErrorText.toLowerCase().includes('occupied') ||
+                activeErrorText.toLowerCase().includes('daemon')) && (
+                <button
+                  type="button"
+                  disabled={resettingDaemon}
+                  onClick={() => void handleResetDaemon()}
+                  className="inline-flex w-fit items-center gap-1.5 rounded-lg bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-rose-400 disabled:opacity-50"
+                >
+                  {resettingDaemon ? (
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  {resettingDaemon ? 'Stopping stale daemon...' : 'Restart Daemon & Free Port'}
+                </button>
               )}
-            </button>
           </div>
         )}
 
         {activeView === 'files' ? (
-          <FileTransferPanel
-            device={readyDevice}
-            onError={recordClientError}
-            onActivity={() => void loadLogs()}
-          />
+          <PanelErrorBoundary name="File Transfer">
+            <FileTransferPanel
+              device={readyDevice}
+              onError={recordClientError}
+              onActivity={loadLogs}
+            />
+          </PanelErrorBoundary>
         ) : (
           <>
         {/* Connection Hero Card */}

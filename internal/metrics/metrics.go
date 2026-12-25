@@ -52,16 +52,20 @@ func (t *Tracker) StreamClosed() {
 
 // Sample computes instantaneous Rx/Tx rates since the previous Sample call.
 func (t *Tracker) Sample() Snapshot {
+	t.mu.Lock()
 	now := time.Now()
 	rx := t.rxTotal.Load()
 	tx := t.txTotal.Load()
 
-	t.mu.Lock()
 	dt := now.Sub(t.lastTime).Seconds()
 	var rxRate, txRate float64
 	if dt > 0 {
-		rxRate = float64(rx-t.lastRx) / dt
-		txRate = float64(tx-t.lastTx) / dt
+		if rx >= t.lastRx {
+			rxRate = float64(rx-t.lastRx) / dt
+		}
+		if tx >= t.lastTx {
+			txRate = float64(tx-t.lastTx) / dt
+		}
 	}
 	t.lastRx = rx
 	t.lastTx = tx

@@ -3,6 +3,7 @@ import { FolderOpen, Plus, RotateCcw, Trash2, X } from 'lucide-react';
 import { pickLocalFolder } from '../api';
 import {
   DEFAULT_CATEGORY_RULES,
+  sanitizeSubfolderName,
   type CategoryRule,
   type DownloadSettings,
 } from '../downloadSettings';
@@ -48,9 +49,10 @@ export function DownloadSettingsPanel({
   };
 
   const handleUpdateRuleFolder = (id: string, folder: string) => {
+    const safeFolder = sanitizeSubfolderName(folder);
     onChange({
       ...settings,
-      rules: settings.rules.map((r) => (r.id === id ? { ...r, folder } : r)),
+      rules: settings.rules.map((r) => (r.id === id ? { ...r, folder: safeFolder } : r)),
     });
   };
 
@@ -62,7 +64,7 @@ export function DownloadSettingsPanel({
   };
 
   const handleAddRule = () => {
-    const folder = newFolder.trim().replace(/[/\\]/g, '');
+    const folder = sanitizeSubfolderName(newFolder);
     const extensions = newExts
       .split(',')
       .map((s) => s.trim().replace(/^\./, '').toLowerCase())
@@ -206,6 +208,7 @@ export function DownloadSettingsPanel({
                   className="card-surface w-24 shrink-0 rounded-md px-2 py-1 text-[11px] font-medium"
                 />
                 <input
+                  key={`${rule.id}:${rule.extensions.join(',')}`}
                   type="text"
                   defaultValue={rule.extensions.join(', ')}
                   aria-label={`Extensions for ${rule.folder}`}

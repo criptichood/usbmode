@@ -8,9 +8,16 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   go-test:
-    name: Go Unit Tests & Cross-Compile Check
+    name: Go Vet, Race Tests & Cross-Compile
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,17 +26,41 @@ jobs:
           go-version-file: 'go.mod'
       - name: Build Android agents & desktop binaries
         run: make all
-      - name: Cross-compile check (macOS & Windows)
+      - name: Go vet & cross-compile check (macOS & Windows)
         run: |
-          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build ./cmd/usbmode-cli ./cmd/usbmode-daemon
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/usbmode-cli ./cmd/usbmode-daemon
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./cmd/usbmode-cli ./cmd/usbmode-daemon
-      - name: Run unit tests
-        run: go test -v ./...
+          go vet ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-cli
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-daemon
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/usbmode-cli
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/usbmode-daemon
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-cli
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-daemon
+      - name: Run unit tests with race detector
+        run: go test -race -v ./...
+
+  frontend-check:
+    name: Frontend Typecheck, Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install dependencies
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Typecheck, test & production build
+        working-directory: apps/desktop
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
 
   bundle-desktop:
     name: Bundle Desktop (${{ matrix.label }})
-    needs: go-test
+    needs: [go-test, frontend-check]
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +93,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
       - name: Install Linux Tauri v2 dependencies
         if: runner.os == 'Linux'
         run: |
@@ -92,6 +127,7 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          if-no-files-found: error
 
       - name: Upload Linux bundles (.AppImage & .deb)
         if: runner.os == 'Linux'
@@ -101,6 +137,7 @@ jobs:
           path: |
             apps/desktop/src-tauri/target/release/bundle/deb/*.deb
             apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
 
       - name: Upload Windows installers (.exe & .msi)
         if: runner.os == 'Windows'
@@ -110,6 +147,7 @@ jobs:
           path: |
             apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
             apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error
 
   release:
     name: Publish GitHub Release
@@ -122,11 +160,23 @@ jobs:
       - name: Download all platform installers
         uses: actions/download-artifact@v4
         with:
-          path: release-assets
-          merge-multiple: true
+          path: downloaded-artifacts
+          merge-multiple: false
 
-      - name: List release assets
-        run: ls -lh release-assets/
+      - name: Collect unique release assets & generate SHA256SUMS.txt
+        run: |
+          mkdir -p release-assets
+          while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            if [ -e "release-assets/$base" ]; then
+              echo "ERROR: Duplicate release asset filename detected: $base" >&2
+              exit 1
+            fi
+            cp "$file" "release-assets/$base"
+          done < <(find downloaded-artifacts -type f -print0)
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-assets/
+          cat release-assets/SHA256SUMS.txt
 
       - name: Create GitHub Release with installers
         uses: softprops/action-gh-release@v2

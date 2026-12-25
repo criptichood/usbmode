@@ -18,14 +18,76 @@ async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Prom
   return invoke<T>(cmd, args);
 }
 
+let cachedDaemonToken: string | null = null;
+let tokenPromise: Promise<string> | null = null;
+
+async function getDaemonToken(): Promise<string> {
+  if (cachedDaemonToken !== null) return cachedDaemonToken;
+  if (!isTauriRuntime()) return '';
+  if (!tokenPromise) {
+    tokenPromise = tauriInvoke<string>('get_daemon_token')
+      .then((tok) => {
+        cachedDaemonToken = tok.trim();
+        return cachedDaemonToken;
+      })
+      .catch(() => {
+        tokenPromise = null;
+        return '';
+      });
+  }
+  return tokenPromise;
+}
+
+async function daemonHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'X-USBMode-Client': 'desktop',
+    ...extra,
+  };
+  const token = await getDaemonToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+async function parseJsonOrError(res: Response, fallbackMsg: string): Promise<Record<string, unknown>> {
+  const text = await res.text();
+  let parsed: Record<string, unknown> = {};
+  if (text.trim()) {
+    try {
+      const val = JSON.parse(text);
+      if (val && typeof val === 'object') {
+        parsed = val as Record<string, unknown>;
+      }
+    } catch {
+      if (!res.ok) {
+        throw new Error(text.trim() || `${fallbackMsg} (${res.status})`);
+      }
+      throw new Error(`Invalid JSON response from daemon (${res.status})`);
+    }
+  }
+  if (!res.ok) {
+    const errMsg = typeof parsed.error === 'string' && parsed.error ? parsed.error : text.trim();
+    throw new Error(errMsg || `${fallbackMsg} (${res.status})`);
+  }
+  return parsed;
+}
+
 export async function ensureDaemonRunning(): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<string>('ensure_daemon');
 }
 
+export async function resetDaemon(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<string>('reset_daemon');
+}
+
 export async function elevateDaemon(): Promise<void> {
   if (!isTauriRuntime()) {
-    throw new Error('Run `sudo ./bin/usbmode-daemon` in terminal to enable Virtual NIC (TUN) mode in browser preview.');
+    throw new Error(
+      'Run `sudo ./bin/usbmode-daemon --allow-unauthenticated` in terminal to enable Virtual NIC (TUN) mode in browser preview.'
+    );
   }
   await tauriInvoke<string>('elevate_daemon');
 }
@@ -66,82 +128,173 @@ export async function revealInFinder(path: string): Promise<void> {
   await tauriInvoke<void>('reveal_in_finder', { path });
 }
 
+/**
+ * Authenticated Server-Sent Events stream using fetch() + ReadableStream so the
+ * per-session Bearer token stays in the Authorization header (never in URLs).
+ */
+export function subscribeDaemonEvents(
+  onStatus: (snap: StatusSnapshot) => void,
+  onOffline: () => void
+): () => void {
+  let stopped = false;
+  let controller: AbortController | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let backoffMs = 1000;
+
+  const scheduleReconnect = () => {
+    if (stopped) return;
+    onOffline();
+    if (retryTimer) clearTimeout(retryTimer);
+    const delay = backoffMs;
+    backoffMs = Math.min(backoffMs * 2, 5000);
+    retryTimer = setTimeout(() => {
+      void connect();
+    }, delay);
+  };
+
+  const connect = async () => {
+    if (stopped) return;
+    controller = new AbortController();
+    try {
+      const headers = await daemonHeaders({ Accept: 'text/event-stream' });
+      const res = await fetch(`${DAEMON_URL}/api/events`, {
+        headers,
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) {
+        scheduleReconnect();
+        return;
+      }
+      backoffMs = 1000;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!stopped) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundary: number;
+        while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+          const rawEvent = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of rawEvent.split('\n')) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (eventName === 'status' && dataLines.length > 0) {
+            try {
+              const snap = JSON.parse(dataLines.join('\n')) as StatusSnapshot;
+              if (snap && typeof snap === 'object' && typeof snap.state === 'string') {
+                onStatus(snap);
+              }
+            } catch {
+              // Ignore malformed SSE frame
+            }
+          }
+        }
+      }
+      if (!stopped) scheduleReconnect();
+    } catch {
+      if (!stopped) scheduleReconnect();
+    }
+  };
+
+  void connect();
+
+  return () => {
+    stopped = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    controller?.abort();
+  };
+}
+
+function timeoutSignal(ms: number): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(ms)
+    : undefined;
+}
+
 export async function fetchStatus(): Promise<StatusSnapshot> {
   const res = await fetch(`${DAEMON_URL}/api/status`, {
-    headers: { 'X-USBMode-Client': 'desktop' },
+    headers: await daemonHeaders(),
+    signal: timeoutSignal(10_000),
   });
-  if (!res.ok) throw new Error(`Daemon status error (${res.status})`);
-  return res.json();
+  return (await parseJsonOrError(res, 'Daemon status error')) as unknown as StatusSnapshot;
 }
 
 export async function fetchLogs(): Promise<LogEntry[]> {
   const res = await fetch(`${DAEMON_URL}/api/logs`, {
-    headers: { 'X-USBMode-Client': 'desktop' },
+    headers: await daemonHeaders(),
+    signal: timeoutSignal(10_000),
   });
-  if (!res.ok) return [];
-  const data = await res.json();
-  return Array.isArray(data.logs) ? data.logs : [];
+  const data = await parseJsonOrError(res, 'Failed to fetch logs');
+  return Array.isArray(data.logs) ? (data.logs as LogEntry[]) : [];
 }
 
 export async function refreshDevices(): Promise<void> {
-  await fetch(`${DAEMON_URL}/api/devices?refresh=1`, {
-    headers: { 'X-USBMode-Client': 'desktop' },
+  const res = await fetch(`${DAEMON_URL}/api/devices?refresh=1`, {
+    headers: await daemonHeaders(),
+    signal: timeoutSignal(10_000),
   });
+  await parseJsonOrError(res, 'Failed to refresh devices');
 }
 
 export async function connectTunnel(mode: TunnelMode, serial?: string): Promise<StatusSnapshot> {
   const res = await fetch(`${DAEMON_URL}/api/connect`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-USBMode-Client': 'desktop',
-    },
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
+    signal: timeoutSignal(30_000),
     body: JSON.stringify({
       mode,
       serial: serial || '',
     }),
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || `Connect failed (${res.status})`);
-  }
-  return data;
+  return (await parseJsonOrError(res, 'Connect failed')) as unknown as StatusSnapshot;
 }
 
 export async function disconnectTunnel(): Promise<StatusSnapshot> {
   const res = await fetch(`${DAEMON_URL}/api/disconnect`, {
     method: 'POST',
-    headers: { 'X-USBMode-Client': 'desktop' },
+    headers: await daemonHeaders(),
+    signal: timeoutSignal(15_000),
   });
-  if (!res.ok) throw new Error(`Disconnect failed (${res.status})`);
-  return res.json();
+  return (await parseJsonOrError(res, 'Disconnect failed')) as unknown as StatusSnapshot;
 }
 
 export async function setAutoReconnect(enabled: boolean): Promise<StatusSnapshot> {
   const res = await fetch(`${DAEMON_URL}/api/settings`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-USBMode-Client': 'desktop',
-    },
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
+    signal: timeoutSignal(10_000),
     body: JSON.stringify({ auto_reconnect: enabled }),
   });
-  if (!res.ok) throw new Error(`Update settings failed (${res.status})`);
-  return res.json();
+  return (await parseJsonOrError(res, 'Update settings failed')) as unknown as StatusSnapshot;
 }
 
-export async function listDeviceFiles(path: string, serial?: string): Promise<FileListResponse> {
+export async function listDeviceFiles(
+  path: string,
+  serial?: string,
+  signal?: AbortSignal
+): Promise<FileListResponse> {
   const params = new URLSearchParams({ path });
   if (serial) params.set('serial', serial);
   const res = await fetch(`${DAEMON_URL}/api/files?${params.toString()}`, {
-    headers: { 'X-USBMode-Client': 'desktop' },
+    headers: await daemonHeaders(),
+    signal: signal ?? timeoutSignal(25_000),
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `Failed to list files (${res.status})`);
+  const data = await parseJsonOrError(res, 'Failed to list files');
   return {
-    serial: data.serial || '',
-    path: data.path || '/storage/emulated/0',
-    downloads_dir: data.downloads_dir || '',
+    serial: typeof data.serial === 'string' ? data.serial : '',
+    path: typeof data.path === 'string' ? data.path : '/storage/emulated/0',
+    downloads_dir: typeof data.downloads_dir === 'string' ? data.downloads_dir : '',
     volumes: Array.isArray(data.volumes) ? data.volumes : [],
     entries: Array.isArray(data.entries) ? data.entries : [],
   };
@@ -160,12 +313,11 @@ export async function uploadDeviceFiles(
   }
   const res = await fetch(`${DAEMON_URL}/api/files/upload`, {
     method: 'POST',
-    headers: { 'X-USBMode-Client': 'desktop' },
+    headers: await daemonHeaders(),
     body: form,
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
-  return Array.isArray(data.uploaded) ? data.uploaded : [];
+  const data = await parseJsonOrError(res, 'Upload failed');
+  return Array.isArray(data.uploaded) ? (data.uploaded as TransferResult[]) : [];
 }
 
 export async function pushLocalPaths(
@@ -175,19 +327,15 @@ export async function pushLocalPaths(
 ): Promise<TransferResult[]> {
   const res = await fetch(`${DAEMON_URL}/api/files/push-paths`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-USBMode-Client': 'desktop',
-    },
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       serial: serial || '',
       remote_dir: remoteDir,
       local_paths: localPaths,
     }),
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `USB push failed (${res.status})`);
-  return Array.isArray(data.uploaded) ? data.uploaded : [];
+  const data = await parseJsonOrError(res, 'USB push failed');
+  return Array.isArray(data.uploaded) ? (data.uploaded as TransferResult[]) : [];
 }
 
 export async function downloadDeviceFile(
@@ -197,10 +345,7 @@ export async function downloadDeviceFile(
 ): Promise<TransferResult> {
   const res = await fetch(`${DAEMON_URL}/api/files/download`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-USBMode-Client': 'desktop',
-    },
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       serial: serial || '',
       remote_path: remotePath,
@@ -208,9 +353,7 @@ export async function downloadDeviceFile(
       local_path: opts?.localPath || '',
     }),
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `Download failed (${res.status})`);
-  return data;
+  return (await parseJsonOrError(res, 'Download failed')) as unknown as TransferResult;
 }
 
 export async function downloadDeviceFilesBulk(
@@ -219,42 +362,30 @@ export async function downloadDeviceFilesBulk(
 ): Promise<TransferResult[]> {
   const res = await fetch(`${DAEMON_URL}/api/files/download-bulk`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-USBMode-Client': 'desktop',
-    },
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       serial: serial || '',
       items,
     }),
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `Bulk download failed (${res.status})`);
-  return Array.isArray(data.downloaded) ? data.downloaded : [];
+  const data = await parseJsonOrError(res, 'Bulk download failed');
+  return Array.isArray(data.downloaded) ? (data.downloaded as TransferResult[]) : [];
 }
 
 export async function createDeviceFolder(remotePath: string, serial?: string): Promise<void> {
   const res = await fetch(`${DAEMON_URL}/api/files/mkdir`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-USBMode-Client': 'desktop',
-    },
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ serial: serial || '', path: remotePath }),
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `Create folder failed (${res.status})`);
+  await parseJsonOrError(res, 'Create folder failed');
 }
 
 export async function deleteDevicePath(remotePath: string, serial?: string): Promise<void> {
   const res = await fetch(`${DAEMON_URL}/api/files/delete`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-USBMode-Client': 'desktop',
-    },
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ serial: serial || '', path: remotePath }),
   });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `Delete failed (${res.status})`);
+  await parseJsonOrError(res, 'Delete failed');
 }

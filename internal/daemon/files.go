@@ -17,7 +17,7 @@ import (
 )
 
 func (s *Service) resolveFileTarget(ctx context.Context, serial string) (*adb.Client, string, error) {
-	client, err := adb.NewClient(s.adbPath)
+	client, err := s.getADBClient()
 	if err != nil {
 		return nil, "", err
 	}
@@ -84,11 +84,19 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const (
+	maxJSONBodyBytes    = 1 << 20   // 1 MiB cap for JSON control/file API requests
+	maxBatchItems       = 500       // Max items in bulk download or drag-drop push
+	maxUploadFiles      = 256       // Max files in a single multipart upload
+	maxUploadTotalBytes = 4 << 30   // 4 GiB total multipart upload cap
+)
+
 func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadTotalBytes)
 
 	// Stream multipart upload (keeps RAM tiny even for large videos/ISOs).
 	mr, err := r.MultipartReader()
@@ -97,17 +105,45 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+
 	var serial, remoteDir string
 	type stagedFile struct {
 		name    string
 		tmpPath string
 	}
-	var staged []stagedFile
+	var pending []stagedFile
 	defer func() {
-		for _, f := range staged {
+		for _, f := range pending {
 			_ = os.Remove(f.tmpPath)
 		}
 	}()
+
+	var client *adb.Client
+	var targetSerial string
+	results := make([]adb.TransferResult, 0)
+	fileCount := 0
+
+	pushOne := func(f stagedFile) error {
+		defer os.Remove(f.tmpPath)
+		if client == nil {
+			var err error
+			client, targetSerial, err = s.svc.resolveFileTarget(ctx, serial)
+			if err != nil {
+				return err
+			}
+		}
+		res, err := client.PushFile(ctx, targetSerial, f.tmpPath, remoteDir, f.name)
+		if err != nil {
+			s.svc.addLog("error", fmt.Sprintf("USB upload %s failed: %v", f.name, err))
+			return err
+		}
+		s.svc.addLog("info", fmt.Sprintf("Uploaded %s (%s) → %s at %s",
+			res.Name, metrics.FormatBytes(uint64(res.SizeBytes)), res.RemotePath, metrics.FormatRate(res.BytesPerSec)))
+		results = append(results, res)
+		return nil
+	}
 
 	for {
 		part, err := mr.NextPart()
@@ -126,6 +162,12 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(io.LimitReader(part, 1024))
 			remoteDir = strings.TrimSpace(string(b))
 		case "file", "files":
+			fileCount++
+			if fileCount > maxUploadFiles {
+				_ = part.Close()
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("too many files in one upload (max %d)", maxUploadFiles)})
+				return
+			}
 			fname := filepath.Base(strings.TrimSpace(part.FileName()))
 			if fname == "" || fname == "." || fname == ".." {
 				_ = part.Close()
@@ -141,40 +183,41 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 				_ = tmp.Close()
 				_ = os.Remove(tmp.Name())
 				_ = part.Close()
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("write temp file: %v", err)})
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("write temp file: %v", err)})
 				return
 			}
-			_ = tmp.Close()
-			staged = append(staged, stagedFile{name: fname, tmpPath: tmp.Name()})
+			if err := tmp.Close(); err != nil {
+				_ = os.Remove(tmp.Name())
+				_ = part.Close()
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("flush temp file: %v", err)})
+				return
+			}
+			_ = part.Close()
+			staged := stagedFile{name: fname, tmpPath: tmp.Name()}
+			// Push and remove each staged file immediately once destination is known so /tmp never fills up.
+			if remoteDir != "" {
+				if err := pushOne(staged); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+			} else {
+				pending = append(pending, staged)
+			}
+			continue
 		}
 		_ = part.Close()
 	}
 
-	if len(staged) == 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no file attached to upload"})
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
-	defer cancel()
-
-	client, targetSerial, err := s.svc.resolveFileTarget(ctx, serial)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-
-	results := make([]adb.TransferResult, 0, len(staged))
-	for _, f := range staged {
-		res, err := client.PushFile(ctx, targetSerial, f.tmpPath, remoteDir, f.name)
-		if err != nil {
-			s.svc.addLog("error", fmt.Sprintf("USB upload %s failed: %v", f.name, err))
+	for _, f := range pending {
+		if err := pushOne(f); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.svc.addLog("info", fmt.Sprintf("Uploaded %s (%s) → %s at %s",
-			res.Name, metrics.FormatBytes(uint64(res.SizeBytes)), res.RemotePath, metrics.FormatRate(res.BytesPerSec)))
-		results = append(results, res)
+	}
+
+	if len(results) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "no file attached to upload"})
+		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -187,6 +230,7 @@ func (s *Server) handlePushPaths(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req struct {
 		Serial     string   `json:"serial"`
 		RemoteDir  string   `json:"remote_dir"`
@@ -198,6 +242,10 @@ func (s *Server) handlePushPaths(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.LocalPaths) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "local_paths is empty"})
+		return
+	}
+	if len(req.LocalPaths) > maxBatchItems {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("too many paths in batch (max %d)", maxBatchItems)})
 		return
 	}
 
@@ -241,6 +289,7 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req struct {
 		Serial     string `json:"serial"`
 		RemotePath string `json:"remote_path"`
@@ -282,6 +331,7 @@ func (s *Server) handleDownloadBulk(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req struct {
 		Serial string `json:"serial"`
 		Items  []struct {
@@ -296,6 +346,10 @@ func (s *Server) handleDownloadBulk(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Items) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "items list is empty"})
+		return
+	}
+	if len(req.Items) > maxBatchItems {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("too many items in bulk download (max %d)", maxBatchItems)})
 		return
 	}
 
@@ -334,6 +388,7 @@ func (s *Server) handleMakeDir(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req struct {
 		Serial string `json:"serial"`
 		Path   string `json:"path"`
@@ -367,6 +422,7 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var req struct {
 		Serial string `json:"serial"`
 		Path   string `json:"path"`

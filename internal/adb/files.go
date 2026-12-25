@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,6 +49,8 @@ type TransferResult struct {
 	BytesPerSec float64 `json:"bytes_per_sec"`
 }
 
+var validExternalVolRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
 // SanitizeRemotePath normalizes and validates an Android path inside Phone Memory or mounted SD Card volumes.
 func SanitizeRemotePath(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
@@ -57,11 +60,25 @@ func SanitizeRemotePath(raw string) (string, error) {
 	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsAny(trimmed, "\r\n") {
 		return "", errors.New("invalid control character in remote path")
 	}
-
-	cleaned := path.Clean(trimmed)
-	if !strings.HasPrefix(cleaned, "/") {
-		cleaned = path.Clean(DefaultStorageRoot + "/" + cleaned)
+	if strings.ContainsRune(trimmed, '\\') {
+		return "", errors.New("backslash is not allowed in remote Android path")
 	}
+
+	var cleaned string
+	if !strings.HasPrefix(trimmed, "/") {
+		for _, seg := range strings.Split(trimmed, "/") {
+			if seg == ".." {
+				return "", fmt.Errorf("path traversal %q is not allowed", raw)
+			}
+		}
+		cleaned = path.Clean(DefaultStorageRoot + "/" + trimmed)
+		if cleaned != DefaultStorageRoot && !strings.HasPrefix(cleaned, DefaultStorageRoot+"/") {
+			return "", fmt.Errorf("relative path %q escapes Phone Memory", raw)
+		}
+	} else {
+		cleaned = path.Clean(trimmed)
+	}
+
 	// Normalize legacy /sdcard symlink alias to canonical Phone Memory path.
 	if cleaned == "/sdcard" {
 		cleaned = DefaultStorageRoot
@@ -77,12 +94,81 @@ func SanitizeRemotePath(raw string) (string, error) {
 	if strings.HasPrefix(cleaned, "/storage/") {
 		rest := strings.TrimPrefix(cleaned, "/storage/")
 		vol := strings.SplitN(rest, "/", 2)[0]
-		if vol != "" && vol != "self" && vol != "emulated" && vol != "enc_emulated" && vol != "." && vol != ".." {
+		if vol != "" &&
+			vol != "self" &&
+			vol != "emulated" &&
+			vol != "enc_emulated" &&
+			vol != "knox-emulated" &&
+			vol != "." &&
+			vol != ".." &&
+			validExternalVolRe.MatchString(vol) {
 			return cleaned, nil
 		}
 	}
 
 	return "", fmt.Errorf("path %q is outside Phone Memory or external SD card storage", raw)
+}
+
+func validateLocalFilename(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return errors.New("invalid filename")
+	}
+	if strings.ContainsRune(name, '\x00') || strings.ContainsAny(name, "\r\n/\\") {
+		return fmt.Errorf("invalid characters in filename %q", name)
+	}
+	upper := strings.ToUpper(strings.TrimSuffix(name, filepath.Ext(name)))
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return fmt.Errorf("reserved filename %q is not allowed", name)
+	}
+	return nil
+}
+
+func resolveNearestExisting(p string) (string, error) {
+	cur := filepath.Clean(p)
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			rel, relErr := filepath.Rel(cur, p)
+			if relErr != nil || rel == "." {
+				return resolved, nil
+			}
+			return filepath.Join(resolved, rel), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(p), nil
+		}
+		cur = parent
+	}
+}
+
+// ValidateLocalHostPath verifies that a local host path is absolute, contains no
+// control characters or UNC shares, and does not resolve into protected OS system directories.
+func ValidateLocalHostPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("local path is empty")
+	}
+	if strings.ContainsRune(trimmed, '\x00') || strings.ContainsAny(trimmed, "\r\n") {
+		return "", errors.New("invalid control character in local path")
+	}
+	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, `//`) {
+		return "", errors.New("network UNC paths are not allowed")
+	}
+	cleaned := filepath.Clean(trimmed)
+	if !filepath.IsAbs(cleaned) {
+		return "", fmt.Errorf("local path %q must be absolute", raw)
+	}
+	resolved, err := resolveNearestExisting(cleaned)
+	if err != nil {
+		return "", err
+	}
+	if isForbiddenSystemPath(resolved) || isForbiddenSystemPath(cleaned) {
+		return "", fmt.Errorf("access to protected system path %q is forbidden", cleaned)
+	}
+	return cleaned, nil
 }
 
 // shellSingleQuote safely wraps a string in POSIX single quotes for `adb shell`.
@@ -228,12 +314,17 @@ func (c *Client) PushFile(ctx context.Context, serial, localPath, remoteDir, des
 	if err != nil {
 		return TransferResult{}, err
 	}
+	safeLocal, err := ValidateLocalHostPath(localPath)
+	if err != nil {
+		return TransferResult{}, err
+	}
+	localPath = safeLocal
 	if destName == "" {
 		destName = filepath.Base(localPath)
 	}
-	destName = filepath.Base(strings.TrimSpace(destName))
-	if destName == "" || destName == "." || destName == ".." {
-		return TransferResult{}, errors.New("invalid destination filename")
+	destName = strings.TrimSpace(destName)
+	if err := validateLocalFilename(destName); err != nil {
+		return TransferResult{}, fmt.Errorf("invalid destination filename: %w", err)
 	}
 
 	st, err := os.Stat(localPath)
@@ -283,19 +374,39 @@ func (c *Client) PullFile(ctx context.Context, serial, remotePath, localDir, exa
 
 	var targetLocal string
 	if strings.TrimSpace(exactLocalPath) != "" {
-		targetLocal = filepath.Clean(strings.TrimSpace(exactLocalPath))
-		if err := os.MkdirAll(filepath.Dir(targetLocal), 0o755); err != nil {
+		safeExact, err := ValidateLocalHostPath(exactLocalPath)
+		if err != nil {
+			return TransferResult{}, err
+		}
+		if err := validateLocalFilename(filepath.Base(safeExact)); err != nil {
+			return TransferResult{}, err
+		}
+		targetLocal = safeExact
+		if err := mkdirAsRealUser(filepath.Dir(targetLocal)); err != nil {
 			return TransferResult{}, fmt.Errorf("prepare destination folder: %w", err)
 		}
 	} else {
 		if strings.TrimSpace(localDir) == "" {
 			localDir = DefaultDownloadsDir()
 		}
-		if err := os.MkdirAll(localDir, 0o755); err != nil {
+		safeDir, err := ValidateLocalHostPath(localDir)
+		if err != nil {
+			return TransferResult{}, err
+		}
+		localDir = safeDir
+		if err := mkdirAsRealUser(localDir); err != nil {
 			return TransferResult{}, fmt.Errorf("prepare local download folder %s: %w", localDir, err)
 		}
 		baseName := path.Base(cleanRemote)
-		targetLocal = uniqueLocalPath(localDir, baseName)
+		if err := validateLocalFilename(baseName); err != nil {
+			return TransferResult{}, fmt.Errorf("unsafe remote filename: %w", err)
+		}
+		candidate := uniqueLocalPath(localDir, baseName)
+		rel, err := filepath.Rel(localDir, candidate)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return TransferResult{}, errors.New("resolved download path escapes destination folder")
+		}
+		targetLocal = candidate
 	}
 
 	start := time.Now()

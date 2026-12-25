@@ -24,6 +24,7 @@
   --border-subtle: var(--border-subtle-light);
   --text-primary: var(--text-primary-light);
   --text-muted: var(--text-muted-light);
+  --scrollbar-thumb: #b6c1d1;
 
   @media (prefers-color-scheme: dark) {
     --surface-canvas: var(--surface-canvas-dark);
@@ -32,6 +33,7 @@
     --border-subtle: var(--border-subtle-dark);
     --text-primary: var(--text-primary-dark);
     --text-muted: var(--text-muted-dark);
+    --scrollbar-thumb: #324155;
   }
 
   @supports (color: light-dark(white, black)) {
@@ -41,9 +43,9 @@
     --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
     --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
     --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+    --scrollbar-thumb: light-dark(#b6c1d1, #324155);
   }
 
-  --scrollbar-thumb: light-dark(#b6c1d1, #324155);
   --scrollbar-track: transparent;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
@@ -78,7 +80,8 @@ body,
 }
 
 button:focus-visible,
-select:focus-visible {
+select:focus-visible,
+input:focus-visible {
   outline: 2px solid #10b981;
   outline-offset: 2px;
 }

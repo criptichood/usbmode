@@ -42,6 +42,9 @@ func NewHandler(dial DialFunc) *Handler {
 func (h *Handler) ServeConn(conn net.Conn) {
 	defer conn.Close()
 
+	// Bound initial protocol sniffing and handshake against slow/stalled clients.
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+
 	br := bufio.NewReaderSize(conn, 32*1024)
 	first, err := br.Peek(1)
 	if err != nil {
@@ -81,9 +84,11 @@ func (h *Handler) handleDirectStream(conn net.Conn, br *bufio.Reader) {
 		if _, err := conn.Write([]byte{protocol.StatusOK}); err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Time{})
 		relayBidirectional(conn, br, upstream)
 
 	case protocol.CmdUDP:
+		_ = conn.SetReadDeadline(time.Time{})
 		if port == 53 {
 			h.handleDirectDNS(conn, br, targetAddr)
 			return
@@ -123,14 +128,19 @@ func (h *Handler) handleDirectDNS(conn net.Conn, br *bufio.Reader, targetAddr st
 
 func (h *Handler) exchangeDNS(targetAddr string, query []byte) ([]byte, error) {
 	// 1. Fast path: UDP DNS directly to target.
-	if resp, err := h.exchangeDNSUDP(targetAddr, query, 1500*time.Millisecond); err == nil {
+	if resp, err := h.exchangeDNSUDP(targetAddr, query, 1200*time.Millisecond); err == nil {
 		return resp, nil
 	}
-	// 2. Fallback: TCP DNS (RFC 1035) to target, then 1.1.1.1:53 / 8.8.8.8:53.
-	candidates := []string{targetAddr, "1.1.1.1:53", "8.8.8.8:53"}
+	// 2. Fallback: deduplicated TCP DNS (RFC 1035) keeping total budget < 8s TUN DNS timeout.
+	rawCandidates := []string{targetAddr, "1.1.1.1:53", "8.8.8.8:53"}
+	seen := make(map[string]struct{}, len(rawCandidates))
 	var lastErr error
-	for _, srv := range candidates {
-		resp, err := h.exchangeDNSTCP(srv, query, 4*time.Second)
+	for _, srv := range rawCandidates {
+		if _, dup := seen[srv]; dup {
+			continue
+		}
+		seen[srv] = struct{}{}
+		resp, err := h.exchangeDNSTCP(srv, query, 2200*time.Millisecond)
 		if err == nil {
 			return resp, nil
 		}
@@ -223,6 +233,8 @@ func (h *Handler) handleDirectUDP(conn net.Conn, br *bufio.Reader, targetAddr st
 			}
 			buf = pkt
 			if _, err := upstream.Write(pkt); err != nil {
+				_ = upstream.Close()
+				_ = conn.Close()
 				return
 			}
 		}
@@ -240,6 +252,8 @@ func (h *Handler) handleDirectUDP(conn net.Conn, br *bufio.Reader, targetAddr st
 				return
 			}
 			if err := protocol.WriteUDPFrame(conn, buf[:n]); err != nil {
+				_ = conn.Close()
+				_ = upstream.Close()
 				return
 			}
 		}
@@ -260,6 +274,17 @@ func (h *Handler) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 	nMethods := int(hdr[1])
 	methods := make([]byte, nMethods)
 	if _, err := io.ReadFull(br, methods); err != nil {
+		return
+	}
+	hasNoAuth := false
+	for _, m := range methods {
+		if m == 0x00 {
+			hasNoAuth = true
+			break
+		}
+	}
+	if !hasNoAuth {
+		_, _ = conn.Write([]byte{0x05, 0xFF})
 		return
 	}
 	// Reply: VER=5, METHOD=0 (No Auth)
@@ -299,6 +324,7 @@ func (h *Handler) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 		if err := writeSOCKS5Success(conn, upstream.LocalAddr()); err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Time{})
 		relayBidirectional(conn, br, upstream)
 
 	default:
@@ -425,6 +451,7 @@ type closeWriter interface {
 }
 
 func relayBidirectional(client net.Conn, clientReader io.Reader, upstream net.Conn) {
+	_ = client.SetReadDeadline(time.Time{})
 	var wg sync.WaitGroup
 	wg.Add(2)
 
@@ -434,6 +461,9 @@ func relayBidirectional(client net.Conn, clientReader io.Reader, upstream net.Co
 		_, _ = io.CopyBuffer(upstream, clientReader, buf)
 		if cw, ok := upstream.(closeWriter); ok {
 			_ = cw.CloseWrite()
+			_ = upstream.SetReadDeadline(time.Now().Add(30 * time.Second))
+		} else {
+			_ = upstream.Close()
 		}
 	}()
 
@@ -441,8 +471,13 @@ func relayBidirectional(client net.Conn, clientReader io.Reader, upstream net.Co
 		defer wg.Done()
 		buf := make([]byte, 32*1024)
 		_, _ = io.CopyBuffer(client, upstream, buf)
+		// *yamux.Stream implements Close() (half-close FIN) rather than CloseWrite();
+		// falling back to Close() prevents permanent stream/goroutine leaks on remote-first close.
 		if cw, ok := client.(closeWriter); ok {
 			_ = cw.CloseWrite()
+			_ = client.SetReadDeadline(time.Now().Add(30 * time.Second))
+		} else {
+			_ = client.Close()
 		}
 	}()
 

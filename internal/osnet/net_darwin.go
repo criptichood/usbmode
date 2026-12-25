@@ -4,6 +4,7 @@ package osnet
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,6 +20,10 @@ const (
 	scutilServiceDNS  = "State:/Network/Service/usbmode/DNS"
 	scutilGlobalIPv4  = "State:/Network/Global/IPv4"
 	scutilGlobalDNS   = "State:/Network/Global/DNS"
+
+	darwinIfconfig = "/sbin/ifconfig"
+	darwinRoute    = "/sbin/route"
+	darwinScutil   = "/usr/sbin/scutil"
 )
 
 // DefaultTUNName asks macOS to auto-allocate the next available native utun interface.
@@ -42,32 +47,32 @@ func CheckPrivileges() error {
 // even with Wi-Fi completely turned off.
 func ConfigureTUN(cfg Config) (*RouteHandle, error) {
 	cfg = cfg.WithDefaults()
-	iface := cfg.InterfaceName
-	if iface == "" {
-		return nil, fmt.Errorf("empty utun interface name")
+	if err := validateTUNConfig(cfg); err != nil {
+		return nil, err
 	}
+	iface := cfg.InterfaceName
 
 	// 1. Configure point-to-point IP & MTU on utunX.
-	if err := runCmd("ifconfig", iface, "inet", cfg.LocalIP, cfg.PeerIP, "netmask", "255.255.255.255", "mtu", strconv.Itoa(cfg.MTU), "up"); err != nil {
+	if err := runCmd(darwinIfconfig, iface, "inet", cfg.LocalIP, cfg.PeerIP, "netmask", "255.255.255.255", "mtu", strconv.Itoa(cfg.MTU), "up"); err != nil {
 		return nil, fmt.Errorf("configure %s ip/mtu: %w", iface, err)
 	}
 
 	// 2. Install split-default routes (overrides Wi-Fi when ON, leaves loopback & LAN intact).
-	if err := runCmd("route", "-n", "add", "-net", "0.0.0.0/1", "-interface", iface); err != nil {
+	if err := runCmd(darwinRoute, "-n", "add", "-net", "0.0.0.0/1", "-interface", iface); err != nil {
 		return nil, fmt.Errorf("add 0.0.0.0/1 route: %w", err)
 	}
-	if err := runCmd("route", "-n", "add", "-net", "128.0.0.0/1", "-interface", iface); err != nil {
-		_ = runCmd("route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", iface)
+	if err := runCmd(darwinRoute, "-n", "add", "-net", "128.0.0.0/1", "-interface", iface); err != nil {
+		_ = runCmd(darwinRoute, "-n", "delete", "-net", "0.0.0.0/1", "-interface", iface)
 		return nil, fmt.Errorf("add 128.0.0.0/1 route: %w", err)
 	}
 
 	// 2b. Prevent IPv6 leaks over Wi-Fi while TUN is active (best-effort; kernel auto-cleans on utun close).
 	ipv6Guarded := false
-	if err := runCmd("route", "-n", "add", "-inet6", "::/1", "-interface", iface); err == nil {
-		if err2 := runCmd("route", "-n", "add", "-inet6", "8000::/1", "-interface", iface); err2 == nil {
+	if err := runCmd(darwinRoute, "-n", "add", "-inet6", "::/1", "-interface", iface); err == nil {
+		if err2 := runCmd(darwinRoute, "-n", "add", "-inet6", "8000::/1", "-interface", iface); err2 == nil {
 			ipv6Guarded = true
 		} else {
-			_ = runCmd("route", "-n", "delete", "-inet6", "::/1", "-interface", iface)
+			_ = runCmd(darwinRoute, "-n", "delete", "-inet6", "::/1", "-interface", iface)
 		}
 	}
 
@@ -76,91 +81,108 @@ func ConfigureTUN(cfg Config) (*RouteHandle, error) {
 	addedDefault := false
 	setGlobal := false
 
-	applyReachability := func() {
+	applyReachability := func(forceService bool) {
 		stateMu.Lock()
 		defer stateMu.Unlock()
 
-		// Always keep our isolated service keys fresh.
-		_ = setMacOSServiceState(iface, cfg.LocalIP, cfg.PeerIP, cfg.DNSServers)
+		// Only write our isolated service keys on startup or if macOS cleared them.
+		if forceService || !scutilHasKey(scutilServiceIPv4) || !scutilHasKey(scutilServiceDNS) {
+			_ = setMacOSServiceState(iface, cfg.LocalIP, cfg.PeerIP, cfg.DNSServers)
+		}
 
 		// If no default route exists (e.g. Wi-Fi is OFF), add one on utunX so NWPathMonitor/apps go online.
 		if !hasDefaultRoute() {
-			if err := runCmd("route", "-n", "add", "-net", "default", "-interface", iface); err == nil {
+			if err := runCmd(darwinRoute, "-n", "add", "-net", "default", "-interface", iface); err == nil {
 				addedDefault = true
 			}
 		}
 
-		// If macOS has no Global IPv4 service (Wi-Fi OFF), publish usbmode as PrimaryService + Global DNS
-		// so SCNetworkReachability and mDNSResponder immediately mark the Mac ONLINE!
-		if !scutilHasKey(scutilGlobalIPv4) || scutilValueContains(scutilGlobalIPv4, scutilServiceID) {
+		// Query Global IPv4 once: only write Global state if Wi-Fi is OFF (key missing) or
+		// if our own service was already published but Global DNS drifted.
+		globalIPv4 := scutilShow(scutilGlobalIPv4)
+		hasGlobal := strings.Contains(globalIPv4, "<dictionary>") && !strings.Contains(globalIPv4, "No such key")
+		if !hasGlobal {
+			if err := setMacOSGlobalState(iface, cfg.PeerIP, cfg.DNSServers); err == nil {
+				setGlobal = true
+			}
+		} else if strings.Contains(globalIPv4, scutilServiceID) && !scutilHasKey(scutilGlobalDNS) {
 			if err := setMacOSGlobalState(iface, cfg.PeerIP, cfg.DNSServers); err == nil {
 				setGlobal = true
 			}
 		}
 	}
 
-	applyReachability()
+	applyReachability(true)
 
-	// Lightweight watcher: if user turns Wi-Fi OFF (or ON) mid-session, keep macOS reachability & DNS alive.
+	// Lightweight watcher: polls every 5s and writes ONLY if Wi-Fi toggled / keys drifted.
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	go func() {
 		defer close(doneCh)
-		ticker := time.NewTicker(1500 * time.Millisecond)
+		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				applyReachability()
+				applyReachability(false)
 			}
 		}
 	}()
 
+	var cleanupOnce sync.Once
+	var cleanupErr error
+
 	return &RouteHandle{
 		IfaceName: iface,
 		cleanup: func() error {
-			close(stopCh)
-			<-doneCh
+			cleanupOnce.Do(func() {
+				close(stopCh)
+				<-doneCh
 
-			stateMu.Lock()
-			defer stateMu.Unlock()
+				stateMu.Lock()
+				defer stateMu.Unlock()
 
-			var errs []string
-			if setGlobal && scutilValueContains(scutilGlobalIPv4, scutilServiceID) {
-				if err := clearMacOSGlobalState(); err != nil {
+				var errs []string
+				if setGlobal && scutilValueContains(scutilGlobalIPv4, scutilServiceID) {
+					if err := clearMacOSGlobalState(); err != nil {
+						errs = append(errs, err.Error())
+					}
+				}
+				if err := clearMacOSServiceState(); err != nil {
 					errs = append(errs, err.Error())
 				}
-			}
-			if err := clearMacOSServiceState(); err != nil {
-				errs = append(errs, err.Error())
-			}
-			if addedDefault {
-				_ = runCmd("route", "-n", "delete", "-net", "default", "-interface", iface)
-			}
-			if ipv6Guarded {
-				_ = runCmd("route", "-n", "delete", "-inet6", "::/1", "-interface", iface)
-				_ = runCmd("route", "-n", "delete", "-inet6", "8000::/1", "-interface", iface)
-			}
-			_ = runCmd("route", "-n", "delete", "-net", "0.0.0.0/1", "-interface", iface)
-			_ = runCmd("route", "-n", "delete", "-net", "128.0.0.0/1", "-interface", iface)
+				if addedDefault {
+					_ = runCmd(darwinRoute, "-n", "delete", "-net", "default", "-interface", iface)
+				}
+				if ipv6Guarded {
+					_ = runCmd(darwinRoute, "-n", "delete", "-inet6", "::/1", "-interface", iface)
+					_ = runCmd(darwinRoute, "-n", "delete", "-inet6", "8000::/1", "-interface", iface)
+				}
+				_ = runCmd(darwinRoute, "-n", "delete", "-net", "0.0.0.0/1", "-interface", iface)
+				_ = runCmd(darwinRoute, "-n", "delete", "-net", "128.0.0.0/1", "-interface", iface)
 
-			if len(errs) > 0 {
-				return fmt.Errorf("teardown warnings: %s", strings.Join(errs, "; "))
-			}
-			return nil
+				if len(errs) > 0 {
+					cleanupErr = fmt.Errorf("teardown warnings: %s", strings.Join(errs, "; "))
+				}
+			})
+			return cleanupErr
 		},
 	}, nil
 }
 
 func hasDefaultRoute() bool {
-	out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, darwinRoute, "-n", "get", "default").CombinedOutput()
 	return err == nil && strings.Contains(string(out), "interface:")
 }
 
 func scutilShow(key string) string {
-	cmd := exec.Command("scutil")
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, darwinScutil)
 	cmd.Stdin = bytes.NewBufferString(fmt.Sprintf("show %s\nquit\n", key))
 	out, _ := cmd.CombinedOutput()
 	return string(out)
@@ -176,7 +198,9 @@ func scutilValueContains(key, needle string) bool {
 }
 
 func runScutil(script string) error {
-	cmd := exec.Command("scutil")
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, darwinScutil)
 	cmd.Stdin = bytes.NewBufferString(script)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -227,7 +251,9 @@ func clearMacOSGlobalState() error {
 }
 
 func runCmd(name string, args ...string) error {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), cmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %s: %w (%s)", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -136,36 +136,60 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
     setHistoryOpen(false);
   }, []);
 
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const lastDeviceSerialRef = useRef<string | undefined>(device?.serial);
+
   const loadDirectory = useCallback(
     async (targetPath: string) => {
+      loadAbortRef.current?.abort();
       if (!device || device.state !== 'device') {
         setEntries([]);
         setVolumes([]);
         return;
       }
+      const seq = ++loadSeqRef.current;
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
+
       collapsePanels();
       setLoading(true);
       setSelectedPaths(new Set());
       setConfirmDeletePath(null);
       setConfirmBulkDelete(false);
       try {
-        const res = await listDeviceFiles(targetPath, device.serial);
+        const res = await listDeviceFiles(targetPath, device.serial, controller.signal);
+        if (seq !== loadSeqRef.current) return;
         setCurrentPath(res.path);
         setEntries(res.entries);
         if (res.volumes.length > 0) setVolumes(res.volumes);
         if (res.downloads_dir) setDefaultDownloadsDir(res.downloads_dir);
       } catch (err) {
+        if (controller.signal.aborted || seq !== loadSeqRef.current) return;
         onError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [device, onError, collapsePanels]
   );
 
   useEffect(() => {
-    void loadDirectory(currentPath);
-  }, [device?.serial, device?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+    const nextSerial = device?.serial;
+    const switchedDevice = nextSerial !== lastDeviceSerialRef.current;
+    lastDeviceSerialRef.current = nextSerial;
+    const target = switchedDevice ? DEFAULT_PHONE_ROOT : currentPathRef.current;
+    if (switchedDevice) {
+      setCurrentPath(DEFAULT_PHONE_ROOT);
+      setSearchQuery('');
+    }
+    void loadDirectory(target);
+    return () => {
+      loadAbortRef.current?.abort();
+    };
+  }, [device?.serial, device?.state, loadDirectory]);
 
   const activeVolume = useMemo<StorageVolume>(() => {
     const match = volumes.find(
@@ -280,7 +304,10 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
     [collapsePanels, humanCurrentLocation, loadDirectory, onActivity, onError, recordUploadResults]
   );
 
-  // Native Tauri v2 Finder / Explorer drag-and-drop listener (gives real OS file & folder paths!)
+  const nativeDropHandlerRef = useRef(handleNativeDropPaths);
+  nativeDropHandlerRef.current = handleNativeDropPaths;
+
+  // Native Tauri v2 Finder / Explorer drag-and-drop listener (subscribed once on mount so SSE ticks never churn it).
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | null = null;
@@ -301,7 +328,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
           } else if (payload.type === 'drop') {
             setDragActive(false);
             if (Array.isArray(payload.paths) && payload.paths.length > 0) {
-              void handleNativeDropPaths(payload.paths);
+              void nativeDropHandlerRef.current(payload.paths);
             }
           }
         });
@@ -319,13 +346,15 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
       mounted = false;
       unlisten?.();
     };
-  }, [handleNativeDropPaths]);
+  }, []);
+
+  const deferredSearch = useDeferredValue(searchQuery);
 
   const filteredEntries = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     if (!q) return entries;
     return entries.filter((e) => e.name.toLowerCase().includes(q));
-  }, [entries, searchQuery]);
+  }, [entries, deferredSearch]);
 
   const allVisibleSelected =
     filteredEntries.length > 0 && filteredEntries.every((e) => selectedPaths.has(e.path));
@@ -474,28 +503,32 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
   };
 
   const handleBulkDelete = async () => {
-    if (!device || selectedPaths.size === 0) return;
+    if (!device || transferring || selectedPaths.size === 0) return;
     const targets = entries.filter((e) => selectedPaths.has(e.path));
     setConfirmBulkDelete(false);
     setTransferring(`Deleting ${targets.length} items...`);
+    let deletedCount = 0;
     try {
       for (const entry of targets) {
         await deleteDevicePath(entry.path, device.serial);
+        deletedCount += 1;
       }
-      showEphemeralToast(`Deleted ${targets.length} items`);
+      showEphemeralToast(`Deleted ${deletedCount} items`);
       setSelectedPaths(new Set());
-      onActivity();
-      await loadDirectory(currentPath);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
       setTransferring(null);
+      if (deletedCount > 0) {
+        onActivity();
+        await loadDirectory(currentPath);
+      }
     }
   };
 
   const handleCreateFolder = async () => {
     const trimmed = newFolderName.trim().replaceAll('/', '');
-    if (!device || !trimmed) return;
+    if (!device || transferring || !trimmed) return;
     setTransferring(`Creating ${trimmed}...`);
     try {
       await createDeviceFolder(`${currentPath}/${trimmed}`, device.serial);
@@ -512,7 +545,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
   };
 
   const handleDeleteSingle = async (entry: FileEntry) => {
-    if (!device) return;
+    if (!device || transferring) return;
     setConfirmDeletePath(null);
     setTransferring(`Deleting ${entry.name}...`);
     try {
@@ -800,12 +833,16 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
 
       {/* Clickable Breadcrumb Trail (compact inside Chapter folder mode) */}
       {!isAtRoot && (
-        <div className="subtle-surface flex items-center gap-1 overflow-x-auto whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[11px]">
+        <nav
+          aria-label="Breadcrumb"
+          className="subtle-surface flex items-center gap-1 overflow-x-auto whitespace-nowrap rounded-xl px-2.5 py-1.5 text-[11px]"
+        >
           {breadcrumbs.map((crumb, idx) => (
             <span key={crumb.path} className="inline-flex items-center gap-1">
               {idx > 0 && <ChevronRight className="text-muted h-3 w-3 shrink-0" aria-hidden="true" />}
               <button
                 type="button"
+                aria-current={idx === breadcrumbs.length - 1 ? 'page' : undefined}
                 onClick={() => {
                   setSearchQuery('');
                   void loadDirectory(crumb.path);
@@ -818,12 +855,12 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
               </button>
             </span>
           ))}
-        </div>
+        </nav>
       )}
 
       {/* Search + Select All Toolbar */}
       <div className="flex items-center gap-2">
-        <div className="subtle-surface relative flex flex-1 items-center rounded-xl px-2.5 py-1.5">
+        <div className="subtle-surface relative flex flex-1 items-center rounded-xl px-2.5 py-1.5 focus-within:ring-2 focus-within:ring-emerald-500">
           <Search className="text-muted mr-2 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <label htmlFor="file-filter-input" className="sr-only">
             Filter items in folder
@@ -886,7 +923,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
           <button
             type="button"
             onClick={() => void handleCreateFolder()}
-            disabled={!newFolderName.trim()}
+            disabled={!newFolderName.trim() || Boolean(transferring)}
             className="rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-slate-950 disabled:opacity-40"
           >
             Create
@@ -896,7 +933,11 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
 
       {/* Active Transfer Spinner */}
       {transferring && (
-        <div className="flex items-center gap-2 rounded-xl bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-400">
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-2 rounded-xl bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-500 dark:text-sky-400"
+        >
           <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
           <span className="truncate">{transferring}</span>
         </div>
@@ -904,7 +945,11 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
 
       {/* Auto-Dismissing Ephemeral Toast (3s) */}
       {toast && !transferring && (
-        <div className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/15 px-3 py-1.5 text-xs text-emerald-400">
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center justify-between gap-2 rounded-xl bg-emerald-500/15 px-3 py-1.5 text-xs text-emerald-600 dark:text-emerald-400"
+        >
           <div className="flex min-w-0 items-center gap-2">
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             <span className="truncate">{toast}</span>
@@ -1061,15 +1106,16 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
               <>
                 <button
                   type="button"
+                  disabled={Boolean(transferring)}
                   onClick={() => void handleBulkDelete()}
-                  className="rounded-lg bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white"
+                  className="rounded-lg bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-50"
                 >
                   Confirm
                 </button>
                 <button
                   type="button"
                   onClick={() => setConfirmBulkDelete(false)}
-                  className="text-muted px-1.5 py-1 text-[11px]"
+                  className="px-1.5 py-1 text-[11px] text-slate-300 hover:text-white"
                 >
                   Cancel
                 </button>
@@ -1088,7 +1134,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
             <button
               type="button"
               onClick={() => setSelectedPaths(new Set())}
-              className="text-muted hover:text-current p-1"
+              className="p-1 text-slate-300 hover:text-white"
               aria-label="Clear selection"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />

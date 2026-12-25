@@ -50,19 +50,42 @@ export const DEFAULT_DOWNLOAD_SETTINGS: DownloadSettings = {
   rules: DEFAULT_CATEGORY_RULES,
 };
 
+function isValidCategoryRule(item: unknown): item is CategoryRule {
+  if (!item || typeof item !== 'object') return false;
+  const r = item as Record<string, unknown>;
+  return (
+    typeof r.id === 'string' &&
+    r.id.trim().length > 0 &&
+    typeof r.folder === 'string' &&
+    Array.isArray(r.extensions) &&
+    r.extensions.every((e) => typeof e === 'string')
+  );
+}
+
 export function loadDownloadSettings(): DownloadSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_DOWNLOAD_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<DownloadSettings>;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return DEFAULT_DOWNLOAD_SETTINGS;
+
+    const rules = Array.isArray(parsed.rules)
+      ? parsed.rules
+          .filter(isValidCategoryRule)
+          .map((r) => ({
+            id: r.id,
+            folder: sanitizeSubfolderName(r.folder),
+            extensions: r.extensions
+              .map((e) => e.trim().replace(/^\./, '').toLowerCase())
+              .filter(Boolean),
+          }))
+      : DEFAULT_CATEGORY_RULES;
+
     return {
       saveMode: parsed.saveMode === 'auto' ? 'auto' : 'ask',
       designatedFolder: typeof parsed.designatedFolder === 'string' ? parsed.designatedFolder : '',
       organizeByType: typeof parsed.organizeByType === 'boolean' ? parsed.organizeByType : true,
-      rules:
-        Array.isArray(parsed.rules) && parsed.rules.length > 0
-          ? parsed.rules
-          : DEFAULT_CATEGORY_RULES,
+      rules,
     };
   } catch {
     return DEFAULT_DOWNLOAD_SETTINGS;
@@ -83,9 +106,17 @@ export function getFileExtension(filename: string): string {
   return filename.slice(idx + 1).toLowerCase();
 }
 
+export function sanitizeSubfolderName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\.\./g, '')
+    .replace(/[/\\]+/g, '')
+    .trim();
+}
+
 export function joinLocalPath(baseDir: string, subFolder: string): string {
   const trimmed = baseDir.replace(/[\\/]+$/, '');
-  const cleanSub = subFolder.trim().replace(/^[/\\]+|[/\\]+$/g, '');
+  const cleanSub = sanitizeSubfolderName(subFolder);
   if (!cleanSub) return trimmed;
   const sep = trimmed.includes('\\') && !trimmed.includes('/') ? '\\' : '/';
   return `${trimmed}${sep}${cleanSub}`;
