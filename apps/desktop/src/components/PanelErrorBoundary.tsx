@@ -1,4 +1,5 @@
 import { Component, type ReactNode } from 'react';
+import { ErrorAlert } from './ErrorAlert';
 
 interface PanelErrorBoundaryProps {
   name: string;
@@ -23,14 +24,12 @@ export class PanelErrorBoundary extends Component<PanelErrorBoundaryProps, Panel
   render() {
     if (this.state.error) {
       return (
-        <section
-          role="alert"
-          className="card-surface flex flex-col items-start gap-2.5 rounded-2xl p-4 text-xs"
-        >
-          <p className="font-semibold text-rose-500">{this.props.name} encountered an unexpected error</p>
-          <p className="text-muted select-text break-words font-mono leading-relaxed">
-            {this.state.error.message || 'Unknown render error'}
-          </p>
+        <section className="card-surface flex flex-col items-start gap-2.5 rounded-2xl p-3.5">
+          <div className="w-full">
+            <ErrorAlert
+              rawError={this.state.error.message || `${this.props.name} encountered an unexpected error`}
+            />
+          </div>
           <button
             type="button"
             onClick={() => this.setState({ error: null })}

@@ -42,6 +42,7 @@ func main() {
 	adbPath := flag.String("adb", "", "optional explicit path to adb binary")
 	tokenFile := flag.String("token-file", "", "path to file containing per-session API bearer token")
 	logFile := flag.String("log-file", "", "optional path for daemon log file (opened with O_NOFOLLOW 0600)")
+	usageFile := flag.String("usage-file", "", "path to persistent data-usage ledger JSON (defaults to per-user config dir)")
 	parentPID := flag.Int("parent-pid", 0, "optional desktop parent PID to watch; auto-exits when parent terminates")
 	allowUnauth := flag.Bool("allow-unauthenticated", false, "disable bearer token requirement (local CLI debugging only)")
 	flag.Parse()
@@ -75,7 +76,11 @@ func main() {
 		log.Fatalf("refusing to start without --token-file (pass --allow-unauthenticated only for local CLI debugging)")
 	}
 
-	svc := daemon.NewService(*adbPath)
+	usagePath := strings.TrimSpace(*usageFile)
+	if usagePath == "" {
+		usagePath = daemon.DefaultUsagePath()
+	}
+	svc := daemon.NewService(*adbPath, daemon.NewUsageStore(usagePath))
 	defer svc.Close()
 
 	stopCh := make(chan struct{})

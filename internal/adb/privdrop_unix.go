@@ -123,6 +123,23 @@ func mkdirAsRealUser(dir string) error {
 	return nil
 }
 
+// chownToRealUser hands a host temp file to the unprivileged SUDO_USER that adb
+// subprocesses run as once privileges are dropped. Without this, a temp file created
+// by the root daemon (mode 0600, root-owned) is unreadable by `adb push`.
+func chownToRealUser(path string) error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	creds, ok := resolveDropCredentials()
+	if !ok {
+		return nil
+	}
+	if err := os.Chown(path, int(creds.uid), int(creds.gid)); err != nil {
+		return fmt.Errorf("chown %s to %d:%d: %w", path, creds.uid, creds.gid, err)
+	}
+	return nil
+}
+
 func isForbiddenSystemPath(resolved string) bool {
 	clean := filepath.Clean(resolved)
 	forbidden := []string{

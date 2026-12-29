@@ -3,6 +3,7 @@ import type { AndroidDevice } from '../types';
 
 interface DeviceCardProps {
   devices: AndroidDevice[];
+  adbError?: string;
   selectedSerial: string;
   onSelectSerial: (serial: string) => void;
   onRefresh: () => void;
@@ -12,6 +13,7 @@ interface DeviceCardProps {
 
 export function DeviceCard({
   devices,
+  adbError,
   selectedSerial,
   onSelectSerial,
   onRefresh,
@@ -33,7 +35,7 @@ export function DeviceCard({
           type="button"
           onClick={onRefresh}
           disabled={refreshing}
-          className="text-muted hover:text-emerald-500 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors"
+          className="text-muted hover:text-emerald-400 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium transition-colors disabled:opacity-50"
           aria-label="Scan for USB Android devices"
         >
           <RefreshCw
@@ -45,15 +47,42 @@ export function DeviceCard({
       </div>
 
       {!active ? (
-        <div className="subtle-surface flex items-start gap-3 rounded-xl p-3">
+        <div
+          className={`subtle-surface flex items-start gap-3 rounded-xl p-3 ${
+            adbError ? 'ring-1 ring-amber-500/30' : ''
+          }`}
+        >
           <div className="mt-0.5 rounded-lg bg-amber-500/15 p-2 text-amber-500">
             <Usb className="h-4 w-4" aria-hidden="true" />
           </div>
-          <div className="text-xs leading-relaxed">
-            <p className="font-semibold">No Android device detected</p>
-            <p className="text-muted mt-0.5">
-              Plug in your phone via a data-capable USB cable with <strong>USB Debugging</strong> enabled. Once trusted, it connects automatically even when locked.
-            </p>
+          <div className="min-w-0 text-xs leading-relaxed">
+            <p className="font-semibold">{adbError ? 'ADB unavailable' : 'No Android device detected'}</p>
+            {adbError ? (
+              <>
+                <p className="text-muted mt-0.5">
+                  USBMode cannot talk to Android devices right now. Make sure Android platform tools
+                  (ADB) are installed and on your PATH, then restart the background service.
+                </p>
+                <p className="text-muted mt-2 font-mono text-[10px] break-words select-text">
+                  {adbError}
+                </p>
+              </>
+            ) : (
+              <ol className="text-muted mt-1.5 space-y-1">
+                <li className="flex gap-1.5">
+                  <span className="text-emerald-500">1.</span>
+                  Plug in your phone with a data-capable USB cable.
+                </li>
+                <li className="flex gap-1.5">
+                  <span className="text-emerald-500">2.</span>
+                  Enable <strong className="text-current">USB Debugging</strong> in Developer options.
+                </li>
+                <li className="flex gap-1.5">
+                  <span className="text-emerald-500">3.</span>
+                  Approve the USB debugging prompt on your phone.
+                </li>
+              </ol>
+            )}
           </div>
         </div>
       ) : (
@@ -79,9 +108,9 @@ export function DeviceCard({
             </div>
           )}
 
-          <div className="subtle-surface flex items-center justify-between gap-3 rounded-xl p-3">
+          <div className="subtle-surface flex items-center justify-between gap-3 rounded-xl p-3 ring-1 ring-emerald-500/15">
             <div className="flex min-w-0 items-center gap-3">
-              <div className="rounded-xl bg-emerald-500/15 p-2.5 text-emerald-500">
+              <div className="rounded-xl bg-emerald-500/15 p-2.5 text-emerald-400">
                 <Smartphone className="h-4 w-4" aria-hidden="true" />
               </div>
               <div className="min-w-0">

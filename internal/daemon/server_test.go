@@ -13,7 +13,7 @@ import (
 const testAuthToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
 func TestDaemonOriginSecurityAndEndpoints(t *testing.T) {
-	svc := NewService("")
+	svc := NewService("", nil)
 	defer svc.Close()
 
 	srv := NewServer("127.0.0.1:0", svc, testAuthToken, nil)
@@ -165,7 +165,7 @@ func TestValidateConnectRequest(t *testing.T) {
 }
 
 func TestConcurrentServiceCloseDoesNotPanic(t *testing.T) {
-	svc := NewService("")
+	svc := NewService("", nil)
 	done := make(chan struct{}, 4)
 	for i := 0; i < 4; i++ {
 		go func() {
@@ -177,4 +177,3 @@ func TestConcurrentServiceCloseDoesNotPanic(t *testing.T) {
 		<-done
 	}
 }
-

@@ -86,11 +86,42 @@ input:focus-visible {
   outline-offset: 2px;
 }
 
+@keyframes usbmode-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(360%);
+  }
+}
+
+.progress-indeterminate {
+  position: relative;
+  overflow: hidden;
+}
+
+.progress-indeterminate::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 28%;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: usbmode-indeterminate 1.15s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+
+  .progress-indeterminate::after {
+    animation: none;
+    width: 100%;
+    opacity: 0.45;
   }
 }

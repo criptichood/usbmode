@@ -37,6 +37,9 @@ type Device struct {
 type Client struct {
 	BinaryPath string
 	userHome   string
+
+	abiMu    sync.Mutex
+	abiCache map[string]string
 }
 
 func resolveRealUserHome() string {
@@ -126,8 +129,33 @@ func (c *Client) command(ctx context.Context, args ...string) (*exec.Cmd, error)
 	return cmd, nil
 }
 
-// ListDevices returns all devices visible to `adb devices -l`.
+// ListDevices returns all devices visible to `adb devices -l`, enriched with CPU ABI
+// and active VPN state queried over adb shell.
 func (c *Client) ListDevices(ctx context.Context) ([]Device, error) {
+	devices, err := c.ListDevicesLight(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range devices {
+		dev := &devices[i]
+		if dev.State != "device" {
+			continue
+		}
+		if abi, ok := c.cachedABI(dev.Serial); ok {
+			dev.ABI = abi
+		} else if abi, err := c.GetABI(ctx, dev.Serial); err == nil && abi != "" {
+			dev.ABI = abi
+			c.storeABI(dev.Serial, abi)
+		}
+		dev.VPNActive = c.HasActiveVPN(ctx, dev.Serial)
+	}
+	return devices, nil
+}
+
+// ListDevicesLight returns devices from `adb devices -l` without spawning per-device
+// adb shell commands. Used by the regular poll loop and file operations that only need
+// serial/state/model metadata.
+func (c *Client) ListDevicesLight(ctx context.Context) ([]Device, error) {
 	cmd, err := c.command(ctx, "devices", "-l")
 	if err != nil {
 		return nil, err
@@ -166,13 +194,27 @@ func (c *Client) ListDevices(ctx context.Context) ([]Device, error) {
 				dev.DeviceName = parts[1]
 			}
 		}
-		if dev.State == "device" {
-			dev.ABI, _ = c.GetABI(ctx, dev.Serial)
-			dev.VPNActive = c.HasActiveVPN(ctx, dev.Serial)
-		}
 		devices = append(devices, dev)
 	}
 	return devices, nil
+}
+
+// cachedABI returns a previously detected CPU ABI for serial so the 2.5s device poll
+// does not spawn an extra adb shell process on every tick.
+func (c *Client) cachedABI(serial string) (string, bool) {
+	c.abiMu.Lock()
+	defer c.abiMu.Unlock()
+	abi, ok := c.abiCache[serial]
+	return abi, ok && abi != ""
+}
+
+func (c *Client) storeABI(serial, abi string) {
+	c.abiMu.Lock()
+	defer c.abiMu.Unlock()
+	if c.abiCache == nil {
+		c.abiCache = make(map[string]string)
+	}
+	c.abiCache[serial] = abi
 }
 
 // GetABI returns the primary CPU ABI of the Android device (e.g., "arm64-v8a").
@@ -193,6 +235,41 @@ func (c *Client) HasActiveVPN(ctx context.Context, serial string) bool {
 	return strings.Contains(out, "tun0")
 }
 
+// WriteTempFileForRealUser creates a temp file, writes data, closes it, and only then
+// hands ownership to the unprivileged SUDO_USER that adb subprocesses run as when the
+// daemon is elevated. Chowning after the write closes the TOCTOU window where the
+// unprivileged user could modify the staged content before it is pushed.
+func WriteTempFileForRealUser(pattern string, data []byte) (string, error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	fail := func(err error) (string, error) {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := chownToRealUser(name); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
+}
+
+// FinalizeTempFileForRealUser hands an already-written and closed temp file to the
+// invoking user so adb subprocesses can read it while the daemon runs elevated.
+func FinalizeTempFileForRealUser(path string) error {
+	return chownToRealUser(path)
+}
+
 // PushAgent uploads the static usbmode-agent binary to /data/local/tmp if missing or changed.
 func (c *Client) PushAgent(ctx context.Context, serial string, binaryData []byte) (bool, error) {
 	sum := sha256.Sum256(binaryData)
@@ -201,24 +278,17 @@ func (c *Client) PushAgent(ctx context.Context, serial string, binaryData []byte
 	// Check if identical binary is already on the phone.
 	remoteCheck, err := c.runDevice(ctx, serial, "shell", fmt.Sprintf("sha256sum %s 2>/dev/null || true", protocol.AgentRemotePath))
 	if err == nil && strings.HasPrefix(strings.TrimSpace(remoteCheck), wantHash) {
-		_, _ = c.runDevice(ctx, serial, "shell", "chmod", "755", protocol.AgentRemotePath)
+		if _, chmodErr := c.runDevice(ctx, serial, "shell", "chmod", "755", protocol.AgentRemotePath); chmodErr != nil {
+			return false, fmt.Errorf("chmod existing agent: %w", chmodErr)
+		}
 		return false, nil
 	}
 
-	tmpFile, err := os.CreateTemp("", "usbmode-agent-*")
+	tmpPath, err := WriteTempFileForRealUser("usbmode-agent-*", binaryData)
 	if err != nil {
 		return false, fmt.Errorf("create temp agent file: %w", err)
 	}
-	tmpPath := tmpFile.Name()
 	defer os.Remove(tmpPath)
-
-	if _, err := tmpFile.Write(binaryData); err != nil {
-		_ = tmpFile.Close()
-		return false, fmt.Errorf("write temp agent file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return false, err
-	}
 
 	if _, err := c.runDevice(ctx, serial, "push", tmpPath, protocol.AgentRemotePath); err != nil {
 		return false, fmt.Errorf("adb push agent: %w", err)
@@ -381,6 +451,49 @@ func (c *Client) RemoveForward(serial string, localPort int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_, _ = c.runDevice(ctx, serial, "forward", "--remove", fmt.Sprintf("tcp:%d", localPort))
+}
+
+type staleForward struct {
+	Serial string
+	Local  string
+	Remote string
+}
+
+// parseStaleForwards extracts USBMode-owned forward specs from `adb forward --list`
+// output, ignoring forwards created by other tools or by the user.
+func parseStaleForwards(output string) []staleForward {
+	var out []staleForward
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 3 {
+			continue
+		}
+		if !strings.HasPrefix(fields[2], "localabstract:usbmode_") {
+			continue
+		}
+		out = append(out, staleForward{Serial: fields[0], Local: fields[1], Remote: fields[2]})
+	}
+	return out
+}
+
+// RemoveStaleForwards removes orphaned ADB port forwards left behind when a previous
+// USBMode daemon was hard-killed before its normal cleanup ran. Returns the count removed.
+func (c *Client) RemoveStaleForwards(ctx context.Context) int {
+	cmd, err := c.command(ctx, "forward", "--list")
+	if err != nil {
+		return 0
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, f := range parseStaleForwards(string(out)) {
+		if _, err := c.runDevice(ctx, f.Serial, "forward", "--remove", f.Local); err == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 func (c *Client) runDevice(ctx context.Context, serial string, args ...string) (string, error) {

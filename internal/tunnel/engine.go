@@ -55,6 +55,8 @@ type Engine struct {
 	tunStk    *tunstack.Stack
 	tracker   *metrics.Tracker
 
+	streamSem chan struct{}
+
 	closeOnce sync.Once
 	closedCh  chan struct{}
 }
@@ -171,6 +173,7 @@ func Start(ctx context.Context, cfg Config) (*Engine, error) {
 		listener:    ln,
 		tunStk:      tunStk,
 		tracker:     tracker,
+		streamSem:   make(chan struct{}, protocol.DefaultMaxStreams),
 		closedCh:    make(chan struct{}),
 	}
 
@@ -180,11 +183,11 @@ func Start(ctx context.Context, cfg Config) (*Engine, error) {
 	return e, nil
 }
 
-func (e *Engine) Mode() Mode               { return e.mode }
-func (e *Engine) Device() adb.Device       { return e.device }
-func (e *Engine) ListenAddr() string       { return e.listenAddr }
+func (e *Engine) Mode() Mode                { return e.mode }
+func (e *Engine) Device() adb.Device        { return e.device }
+func (e *Engine) ListenAddr() string        { return e.listenAddr }
 func (e *Engine) Metrics() *metrics.Tracker { return e.tracker }
-func (e *Engine) Closed() <-chan struct{}  { return e.closedCh }
+func (e *Engine) Closed() <-chan struct{}   { return e.closedCh }
 
 // TUNInterface returns the OS virtual network interface name (e.g. "utun5" or "usbmode0") when in TUN mode.
 func (e *Engine) TUNInterface() string {
@@ -223,7 +226,16 @@ func (e *Engine) acceptLoop() {
 		if err != nil {
 			return
 		}
-		go e.bridgeConn(clientConn)
+		select {
+		case e.streamSem <- struct{}{}:
+			go func() {
+				defer func() { <-e.streamSem }()
+				e.bridgeConn(clientConn)
+			}()
+		default:
+			// Stream cap reached; refuse new local connections instead of exhausting resources.
+			_ = clientConn.Close()
+		}
 	}
 }
 

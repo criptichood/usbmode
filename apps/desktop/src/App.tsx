@@ -3,8 +3,7 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
-  Check,
-  Copy,
+  BarChart3,
   FolderOpen,
   Globe,
   Loader2,
@@ -13,7 +12,6 @@ import {
   RotateCcw,
   Shield,
   Wifi,
-  X,
 } from 'lucide-react';
 import {
   connectTunnel,
@@ -22,6 +20,7 @@ import {
   ensureDaemonRunning,
   fetchLogs,
   fetchStatus,
+  getErrorCode,
   isTauriRuntime,
   refreshDevices,
   resetDaemon,
@@ -29,7 +28,9 @@ import {
   setTrayStatus,
   subscribeDaemonEvents,
 } from './api';
+import { DataUsagePanel } from './components/DataUsagePanel';
 import { DeviceCard } from './components/DeviceCard';
+import { ErrorAlert } from './components/ErrorAlert';
 import { FileTransferPanel } from './components/FileTransferPanel';
 import { LogDrawer, type LogTab } from './components/LogDrawer';
 import { PanelErrorBoundary } from './components/PanelErrorBoundary';
@@ -47,18 +48,17 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [resettingDaemon, setResettingDaemon] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [copiedError, setCopiedError] = useState(false);
+  const [actionError, setActionError] = useState<{ message: string; code?: string } | null>(null);
+  const [dismissedStatusError, setDismissedStatusError] = useState<string | null>(null);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logTab, setLogTab] = useState<LogTab>('connection');
-  const [activeView, setActiveView] = useState<'tether' | 'files'>('tether');
+  const [activeView, setActiveView] = useState<'tether' | 'files' | 'usage'>('tether');
 
   const stopEventsRef = useRef<(() => void) | null>(null);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nextClientErrId = useRef(1_000_000);
 
-  const recordClientError = useCallback((message: string) => {
-    setActionError(message);
+  const recordClientError = useCallback((message: string, code?: string) => {
+    setActionError(code ? { message, code } : { message });
     nextClientErrId.current += 1;
     setClientErrors((prev) => [
       ...prev.slice(-99),
@@ -67,6 +67,7 @@ export default function App() {
         timestamp: Date.now(),
         level: 'error',
         message,
+        ...(code ? { code } : {}),
       },
     ]);
   }, []);
@@ -129,7 +130,6 @@ export default function App() {
       cancelled = true;
       stopEventsRef.current?.();
       stopEventsRef.current = null;
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, [loadLogs, subscribeToDaemon]);
 
@@ -167,7 +167,8 @@ export default function App() {
     setBusy(true);
     try {
       if (isConnected) {
-        await disconnectTunnel();
+        const snap = await disconnectTunnel();
+        setStatus(snap);
         await setTrayStatus('');
       } else {
         // In Virtual NIC (TUN) mode, go straight to elevateDaemon when not elevated or daemon is offline
@@ -180,11 +181,17 @@ export default function App() {
           subscribeToDaemon();
         }
 
-        await connectTunnel(selectedMode, readyDevice?.serial || selectedSerial);
+        const snap = await connectTunnel(selectedMode, readyDevice?.serial || selectedSerial);
+        setStatus(snap);
+        setDaemonOffline(false);
+        setDismissedStatusError(null);
+        if (snap.state === 'connected') {
+          void setTrayStatus(`↓ ${formatRate(snap.metrics?.rx_bytes_per_sec ?? 0)}`);
+        }
       }
       await loadLogs();
     } catch (err) {
-      recordClientError(err instanceof Error ? err.message : String(err));
+      recordClientError(err instanceof Error ? err.message : String(err), getErrorCode(err));
       await loadLogs();
     } finally {
       setBusy(false);
@@ -194,6 +201,7 @@ export default function App() {
   const handleResetDaemon = async () => {
     setResettingDaemon(true);
     setActionError(null);
+    setDismissedStatusError(null);
     try {
       await resetDaemon();
       subscribeToDaemon();
@@ -203,7 +211,8 @@ export default function App() {
       await loadLogs();
     } catch (err) {
       recordClientError(
-        typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to restart daemon'
+        typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to restart daemon',
+        getErrorCode(err)
       );
     } finally {
       setResettingDaemon(false);
@@ -228,7 +237,8 @@ export default function App() {
           ? err
           : err instanceof Error
             ? err.message
-            : 'Unable to reach usbmode-daemon'
+            : 'Unable to reach usbmode-daemon',
+        getErrorCode(err)
       );
     } finally {
       setRefreshing(false);
@@ -249,17 +259,22 @@ export default function App() {
     return combined;
   }, [daemonLogs, clientErrors]);
 
-  const activeErrorText = actionError || status?.last_error || null;
+  const statusError = status?.last_error || null;
+  const statusErrorCode = status?.last_error_code || undefined;
+  const statusErrorKey = statusError ? `${statusError}|${statusErrorCode ?? ''}` : null;
+  const showStatusError = Boolean(
+    statusError && statusErrorKey && statusErrorKey !== dismissedStatusError
+  );
+  const activeErrorText = actionError?.message || (showStatusError ? statusError : null);
+  const activeErrorCode = actionError?.code ?? (showStatusError ? statusErrorCode : undefined);
 
-  const handleCopyError = async () => {
-    if (!activeErrorText) return;
-    try {
-      await navigator.clipboard.writeText(activeErrorText);
-      setCopiedError(true);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopiedError(false), 1600);
-    } catch {
-      // Ignore clipboard failure
+  const handleDismissError = () => {
+    if (actionError) {
+      setActionError(null);
+      return;
+    }
+    if (statusErrorKey) {
+      setDismissedStatusError(statusErrorKey);
     }
   };
 
@@ -269,7 +284,10 @@ export default function App() {
       const updated = await setAutoReconnect(next);
       setStatus(updated);
     } catch (err) {
-      recordClientError(err instanceof Error ? err.message : 'Failed to update auto-reconnect');
+      recordClientError(
+        err instanceof Error ? err.message : 'Failed to update auto-reconnect',
+        getErrorCode(err)
+      );
     }
   };
 
@@ -280,15 +298,19 @@ export default function App() {
   const activeStreams = status?.metrics?.active_streams ?? 0;
 
   return (
-    <div className="mx-auto flex min-h-full max-w-md flex-col gap-3.5 p-4">
+    <div className="relative mx-auto flex min-h-full w-full max-w-md flex-col gap-3.5 p-4 md:max-w-4xl md:gap-4 md:p-5">
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-x-0 top-0 -z-10 h-64 bg-[radial-gradient(ellipse_at_top,rgba(16,185,129,0.10),transparent_65%)]"
+      />
       {/* Header */}
       <header className="flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <div
-            className={`flex h-9 w-9 items-center justify-center rounded-xl transition-colors ${
+            className={`flex h-9 w-9 items-center justify-center rounded-xl border transition-colors ${
               isConnected
-                ? 'bg-emerald-500/20 text-emerald-500'
-                : 'subtle-surface text-muted'
+                ? 'border-emerald-500/30 bg-emerald-500/20 text-emerald-400'
+                : 'subtle-surface border-current/10 text-muted'
             }`}
           >
             <Network className="h-5 w-5" aria-hidden="true" />
@@ -301,7 +323,8 @@ export default function App() {
 
         <div className="flex items-center gap-2">
           {status?.elevated && (
-            <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-500">
+            <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-400">
+              <Shield className="h-3 w-3" aria-hidden="true" />
               TUN Ready
             </span>
           )}
@@ -322,11 +345,13 @@ export default function App() {
             </button>
           ) : (
             <span
+              role="status"
+              aria-live="polite"
               className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
                 daemonOffline
                   ? 'bg-rose-500/15 text-rose-500'
                   : isConnected
-                    ? 'bg-emerald-500/15 text-emerald-500'
+                    ? 'bg-emerald-500/15 text-emerald-400'
                     : 'subtle-surface text-muted'
               }`}
             >
@@ -346,104 +371,76 @@ export default function App() {
         </div>
       </header>
 
-      {/* Primary View Switcher: Tether | Files */}
+      {/* Primary View Switcher: Tether | Files | Data Usage */}
       <nav
-        className="subtle-surface grid grid-cols-2 gap-1 rounded-xl p-1"
+        className="subtle-surface grid grid-cols-3 gap-1 rounded-xl p-1"
         aria-label="Primary workspace"
       >
         <button
           type="button"
           aria-pressed={activeView === 'tether'}
           onClick={() => setActiveView('tether')}
-          className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-all ${
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs font-semibold transition-all ${
             activeView === 'tether'
               ? 'card-surface text-emerald-500 shadow-xs'
               : 'text-muted hover:text-current'
           }`}
         >
-          <Network className="h-3.5 w-3.5" aria-hidden="true" />
+          <Network className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           USB Tether
         </button>
         <button
           type="button"
           aria-pressed={activeView === 'files'}
           onClick={() => setActiveView('files')}
-          className={`flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold transition-all ${
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs font-semibold transition-all ${
             activeView === 'files'
               ? 'card-surface text-emerald-500 shadow-xs'
               : 'text-muted hover:text-current'
           }`}
         >
-          <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+          <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           File Transfer
+        </button>
+        <button
+          type="button"
+          aria-pressed={activeView === 'usage'}
+          onClick={() => setActiveView('usage')}
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs font-semibold transition-all ${
+            activeView === 'usage'
+              ? 'card-surface text-emerald-500 shadow-xs'
+              : 'text-muted hover:text-current'
+          }`}
+        >
+          <BarChart3 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          Data Usage
         </button>
       </nav>
 
       {/* Main Content */}
       <main className="flex flex-1 flex-col gap-3.5">
-        {/* Copyable Error Alert (visible in both Tether & File Transfer views) */}
+        {/* Friendly copyable Error Alert (visible in both Tether & File Transfer views) */}
         {activeErrorText && (
-          <div
-            role="alert"
-            className="flex flex-col gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-400"
-          >
-            <div className="flex items-start justify-between gap-2.5">
-              <p className="select-text break-words font-mono leading-relaxed">{activeErrorText}</p>
-              <div className="flex shrink-0 items-center gap-1">
-                <button
-                  type="button"
-                  onClick={handleCopyError}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-semibold text-rose-600 transition-colors hover:bg-rose-500/20 dark:text-rose-300"
-                  aria-label="Copy error message"
-                >
-                  {copiedError ? (
-                    <>
-                      <Check className="h-3 w-3 text-emerald-500" aria-hidden="true" />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3 w-3" aria-hidden="true" />
-                      Copy
-                    </>
-                  )}
-                </button>
-                {actionError && (
-                  <button
-                    type="button"
-                    onClick={() => setActionError(null)}
-                    className="rounded-lg p-1 text-rose-500/80 transition-colors hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-300"
-                    aria-label="Dismiss error"
-                  >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {isTauriRuntime() &&
-              (daemonOffline ||
-                activeErrorText.includes('47192') ||
-                activeErrorText.toLowerCase().includes('occupied') ||
-                activeErrorText.toLowerCase().includes('daemon')) && (
-                <button
-                  type="button"
-                  disabled={resettingDaemon}
-                  onClick={() => void handleResetDaemon()}
-                  className="inline-flex w-fit items-center gap-1.5 rounded-lg bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-rose-400 disabled:opacity-50"
-                >
-                  {resettingDaemon ? (
-                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                  )}
-                  {resettingDaemon ? 'Stopping stale daemon...' : 'Restart Daemon & Free Port'}
-                </button>
-              )}
-          </div>
+          <ErrorAlert
+            rawError={activeErrorText}
+            code={activeErrorCode}
+            onDismiss={handleDismissError}
+            canRestartDaemon={isTauriRuntime()}
+            daemonOffline={daemonOffline}
+            restarting={resettingDaemon}
+            onRestartDaemon={() => void handleResetDaemon()}
+            onOpenDiagnostics={() => {
+              setLogTab('errors');
+              setLogsOpen(true);
+            }}
+          />
         )}
 
-        {activeView === 'files' ? (
+        {activeView === 'usage' ? (
+          <PanelErrorBoundary name="Data Usage">
+            <DataUsagePanel onError={recordClientError} />
+          </PanelErrorBoundary>
+        ) : activeView === 'files' ? (
           <PanelErrorBoundary name="File Transfer">
             <FileTransferPanel
               device={readyDevice}
@@ -452,159 +449,218 @@ export default function App() {
             />
           </PanelErrorBoundary>
         ) : (
-          <>
-        {/* Connection Hero Card */}
-        <section className="card-surface rounded-2xl p-4">
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0">
-              <p className="text-sm font-semibold">
-                {isConnected
-                  ? status.mode === 'tun'
-                    ? `Virtual NIC (${status.tun_interface || 'utun'})`
-                    : `Local Proxy (${status.listen_addr || '127.0.0.1:1080'})`
-                  : 'Ready to Tether'}
-              </p>
-              <p className="text-muted mt-0.5 text-xs">
-                {isConnected
-                  ? `Uptime ${formatUptime(status.uptime_sec)} • ${activeStreams} active streams`
-                  : readyDevice
-                    ? `Connected to ${readyDevice.model || readyDevice.serial}`
-                    : 'Connect an Android phone via USB'}
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleToggleConnection}
-              disabled={isTransitioning || (!isConnected && !readyDevice && !daemonOffline)}
-              aria-pressed={isConnected}
-              className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold shadow-sm transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
-                isConnected
-                  ? 'bg-rose-500 text-white hover:bg-rose-600'
-                  : 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
-              }`}
-            >
-              {isTransitioning ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <Power className="h-4 w-4" aria-hidden="true" />
-              )}
-              {isTransitioning
-                ? isConnected
-                  ? 'Stopping...'
-                  : 'Starting...'
-                : isConnected
-                  ? 'Disconnect'
-                  : 'Connect'}
-            </button>
-          </div>
-
-          {/* Mode Selector */}
-          <div className="subtle-surface mt-3.5 grid grid-cols-2 gap-1 rounded-xl p-1" role="group" aria-label="Routing mode">
-            <button
-              type="button"
-              disabled={isConnected || isTransitioning}
-              aria-pressed={selectedMode === 'tun'}
-              onClick={() => setSelectedMode('tun')}
-              className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition-all disabled:opacity-70 ${
-                selectedMode === 'tun'
-                  ? 'card-surface shadow-xs text-emerald-500'
-                  : 'text-muted hover:text-current'
-              }`}
-            >
-              <Globe className="h-3.5 w-3.5" aria-hidden="true" />
-              Virtual NIC (All Apps)
-            </button>
-            <button
-              type="button"
-              disabled={isConnected || isTransitioning}
-              aria-pressed={selectedMode === 'proxy'}
-              onClick={() => setSelectedMode('proxy')}
-              className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition-all disabled:opacity-70 ${
-                selectedMode === 'proxy'
-                  ? 'card-surface shadow-xs text-emerald-500'
-                  : 'text-muted hover:text-current'
-              }`}
-            >
-              <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
-              Proxy Only (No Admin)
-            </button>
-          </div>
-
-          {selectedMode === 'tun' && !status?.elevated && !isConnected && (
-            <p className="text-muted mt-2.5 flex items-center gap-1.5 text-[11px]">
-              <Shield className="h-3.5 w-3.5 shrink-0 text-sky-500" aria-hidden="true" />
-              Clicking Connect will request administrator permission once to create your virtual network card.
-            </p>
-          )}
-
-          {/* Auto-Reconnect Switch */}
-          <div className="mt-3 flex items-center justify-between border-t border-current/10 pt-2.5">
-            <span id="auto-reconnect-label" className="text-muted text-xs">
-              Auto-reconnect if USB replugs
-            </span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={status?.auto_reconnect ?? true}
-              aria-labelledby="auto-reconnect-label"
-              disabled={daemonOffline}
-              onClick={handleToggleAutoReconnect}
-              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-40 ${
-                (status?.auto_reconnect ?? true) ? 'bg-emerald-500' : 'bg-slate-600'
-              }`}
-            >
-              <span
-                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
-                  (status?.auto_reconnect ?? true) ? 'translate-x-4.5' : 'translate-x-1'
+          <div className="grid gap-3.5 md:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)] md:items-start">
+            <div className="flex flex-col gap-3.5">
+              {/* Connection Hero Card */}
+              <section
+                className={`card-surface rounded-2xl p-4 transition-shadow ${
+                  isConnected
+                    ? 'shadow-[0_0_30px_-12px_rgba(16,185,129,0.45)] ring-1 ring-emerald-500/30'
+                    : ''
                 }`}
+              >
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          isConnected
+                            ? 'animate-pulse bg-emerald-500'
+                            : isTransitioning
+                              ? 'bg-amber-400'
+                              : 'bg-slate-500'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <p className="truncate text-sm font-semibold">
+                        {isConnected
+                          ? status.mode === 'tun'
+                            ? `Virtual NIC (${status.tun_interface || 'utun'})`
+                            : `Local Proxy (${status.listen_addr || '127.0.0.1:1080'})`
+                          : isTransitioning
+                            ? 'Starting tunnel...'
+                            : 'Ready to Tether'}
+                      </p>
+                    </div>
+                    <p className="text-muted mt-1 text-xs" aria-live="polite">
+                      {isConnected
+                        ? `Uptime ${formatUptime(status.uptime_sec)} • ${activeStreams} active streams`
+                        : readyDevice
+                          ? `${readyDevice.model || readyDevice.serial} ready over USB`
+                          : 'Connect an Android phone via USB to begin'}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleConnection}
+                    disabled={isTransitioning || (!isConnected && !readyDevice && !daemonOffline)}
+                    aria-pressed={isConnected}
+                    className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold shadow-sm ring-1 transition-all active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
+                      isConnected
+                        ? 'bg-rose-500 text-white ring-rose-400/50 hover:bg-rose-600'
+                        : 'bg-emerald-500 text-slate-950 ring-emerald-400/50 hover:bg-emerald-400'
+                    }`}
+                  >
+                    {isTransitioning ? (
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Power className="h-4 w-4" aria-hidden="true" />
+                    )}
+                    {isTransitioning
+                      ? isConnected
+                        ? 'Stopping...'
+                        : 'Starting...'
+                      : isConnected
+                        ? 'Disconnect'
+                        : 'Connect'}
+                  </button>
+                </div>
+
+                {/* Mode Selector */}
+                <div
+                  className="subtle-surface mt-3.5 grid grid-cols-2 gap-1 rounded-xl p-1"
+                  role="group"
+                  aria-label="Routing mode"
+                >
+                  <button
+                    type="button"
+                    disabled={isConnected || isTransitioning}
+                    aria-pressed={selectedMode === 'tun'}
+                    onClick={() => setSelectedMode('tun')}
+                    title="Route all system traffic through a dedicated virtual network card (requires admin permission)"
+                    className={`flex flex-col items-center justify-center gap-0.5 rounded-lg px-2 py-1.5 transition-all disabled:opacity-70 ${
+                      selectedMode === 'tun'
+                        ? 'card-surface text-emerald-500 shadow-xs'
+                        : 'text-muted hover:text-current'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                      <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                      Virtual NIC
+                    </span>
+                    <span
+                      className={`text-[10px] ${
+                        selectedMode === 'tun' ? 'text-emerald-500/80' : 'text-muted'
+                      }`}
+                    >
+                      All apps
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isConnected || isTransitioning}
+                    aria-pressed={selectedMode === 'proxy'}
+                    onClick={() => setSelectedMode('proxy')}
+                    title="Expose a local SOCKS5 + HTTP proxy on 127.0.0.1:1080 without administrator rights"
+                    className={`flex flex-col items-center justify-center gap-0.5 rounded-lg px-2 py-1.5 transition-all disabled:opacity-70 ${
+                      selectedMode === 'proxy'
+                        ? 'card-surface text-emerald-500 shadow-xs'
+                        : 'text-muted hover:text-current'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                      <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
+                      Proxy only
+                    </span>
+                    <span
+                      className={`text-[10px] ${
+                        selectedMode === 'proxy' ? 'text-emerald-500/80' : 'text-muted'
+                      }`}
+                    >
+                      No admin needed
+                    </span>
+                  </button>
+                </div>
+
+                {selectedMode === 'tun' && !status?.elevated && !isConnected && (
+                  <p className="text-muted mt-2.5 flex items-start gap-1.5 text-[11px] leading-relaxed">
+                    <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-500" aria-hidden="true" />
+                    One-time administrator approval is needed to create the virtual network adapter.
+                  </p>
+                )}
+
+                {/* Auto-Reconnect Switch */}
+                <div className="mt-3 flex items-center justify-between border-t border-current/10 pt-2.5">
+                  <span id="auto-reconnect-label" className="text-muted text-xs">
+                    Auto-reconnect if USB replugs
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={status?.auto_reconnect ?? true}
+                    aria-labelledby="auto-reconnect-label"
+                    disabled={daemonOffline}
+                    onClick={handleToggleAutoReconnect}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-40 ${
+                      (status?.auto_reconnect ?? true) ? 'bg-emerald-500' : 'bg-slate-600'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                        (status?.auto_reconnect ?? true) ? 'translate-x-4.5' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </section>
+
+              {/* Live Speed Cards */}
+              <div className="grid grid-cols-2 gap-3">
+                <div className="card-surface rounded-2xl p-3.5">
+                  <div className="flex items-center justify-between">
+                    <div className="text-muted flex items-center gap-1.5 text-xs font-medium">
+                      <ArrowDown className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+                      Download
+                    </div>
+                    {isConnected && (
+                      <span className="text-[10px] font-semibold text-emerald-500">Live</span>
+                    )}
+                  </div>
+                  <p className="tabular-nums mt-1.5 text-2xl font-bold tracking-tight">
+                    {formatRate(rxBps)}
+                  </p>
+                  <p className="text-muted tabular-nums mt-0.5 text-[11px]">
+                    Session {formatBytes(rxTotal)}
+                  </p>
+                </div>
+
+                <div className="card-surface rounded-2xl p-3.5">
+                  <div className="flex items-center justify-between">
+                    <div className="text-muted flex items-center gap-1.5 text-xs font-medium">
+                      <ArrowUp className="h-3.5 w-3.5 text-sky-500" aria-hidden="true" />
+                      Upload
+                    </div>
+                    {isConnected && (
+                      <span className="text-[10px] font-semibold text-sky-400">Live</span>
+                    )}
+                  </div>
+                  <p className="tabular-nums mt-1.5 text-2xl font-bold tracking-tight">
+                    {formatRate(txBps)}
+                  </p>
+                  <p className="text-muted tabular-nums mt-0.5 text-[11px]">
+                    Session {formatBytes(txTotal)}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-3.5">
+              {/* Live 60s Throughput Graph */}
+              <SpeedChart history={history} connected={isConnected} />
+
+              {/* Device Card */}
+              <DeviceCard
+                devices={devices}
+                adbError={status?.adb_error}
+                selectedSerial={selectedSerial}
+                onSelectSerial={setSelectedSerial}
+                onRefresh={handleRefresh}
+                refreshing={refreshing}
+                disabled={isConnected || isTransitioning}
               />
-            </button>
-          </div>
-        </section>
-
-        {/* Live Speed Cards */}
-        <div className="grid grid-cols-2 gap-3">
-          <div className="card-surface rounded-2xl p-3.5">
-            <div className="text-muted flex items-center gap-1.5 text-xs font-medium">
-              <ArrowDown className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
-              Download
             </div>
-            <p className="tabular-nums mt-1 text-xl font-bold tracking-tight">
-              {formatRate(rxBps)}
-            </p>
-            <p className="text-muted tabular-nums mt-0.5 text-[11px]">
-              Session: {formatBytes(rxTotal)}
-            </p>
           </div>
-
-          <div className="card-surface rounded-2xl p-3.5">
-            <div className="text-muted flex items-center gap-1.5 text-xs font-medium">
-              <ArrowUp className="h-3.5 w-3.5 text-sky-500" aria-hidden="true" />
-              Upload
-            </div>
-            <p className="tabular-nums mt-1 text-xl font-bold tracking-tight">
-              {formatRate(txBps)}
-            </p>
-            <p className="text-muted tabular-nums mt-0.5 text-[11px]">
-              Session: {formatBytes(txTotal)}
-            </p>
-          </div>
-        </div>
-
-        {/* Live 60s Throughput Graph */}
-        <SpeedChart history={history} connected={isConnected} />
-
-        {/* Device Card */}
-        <DeviceCard
-          devices={devices}
-          selectedSerial={selectedSerial}
-          onSelectSerial={setSelectedSerial}
-          onRefresh={handleRefresh}
-          refreshing={refreshing}
-          disabled={isConnected || isTransitioning}
-        />
-          </>
         )}
 
         {/* Diagnostics Drawer (Connection Log + Error Log) */}

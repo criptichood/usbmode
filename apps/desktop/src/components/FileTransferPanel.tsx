@@ -22,8 +22,10 @@ import {
 import {
   createDeviceFolder,
   deleteDevicePath,
+  deleteDevicePaths,
   downloadDeviceFile,
   downloadDeviceFilesBulk,
+  getErrorCode,
   isTauriRuntime,
   listDeviceFiles,
   pickLocalFolder,
@@ -51,7 +53,7 @@ import { TransferHistoryPanel } from './TransferHistoryPanel';
 
 interface FileTransferPanelProps {
   device?: AndroidDevice;
-  onError: (message: string) => void;
+  onError: (message: string, code?: string) => void;
   onActivity: () => void;
 }
 
@@ -166,7 +168,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
         if (res.downloads_dir) setDefaultDownloadsDir(res.downloads_dir);
       } catch (err) {
         if (controller.signal.aborted || seq !== loadSeqRef.current) return;
-        onError(err instanceof Error ? err.message : String(err));
+        onError(err instanceof Error ? err.message : String(err), getErrorCode(err));
       } finally {
         if (seq === loadSeqRef.current) {
           setLoading(false);
@@ -296,7 +298,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
         onActivity();
         await loadDirectory(targetDir);
       } catch (err) {
-        onError(err instanceof Error ? err.message : String(err));
+        onError(err instanceof Error ? err.message : String(err), getErrorCode(err));
       } finally {
         setTransferring(null);
       }
@@ -399,7 +401,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
       onActivity();
       await loadDirectory(currentPath);
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      onError(err instanceof Error ? err.message : String(err), getErrorCode(err));
     } finally {
       setTransferring(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -447,7 +449,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
       showEphemeralToast(`Saved ${res.name} (${formatBytes(res.size_bytes)})`);
       onActivity();
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      onError(err instanceof Error ? err.message : String(err), getErrorCode(err));
     } finally {
       setTransferring(null);
     }
@@ -477,7 +479,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
       }));
 
       setTransferring(`Downloading ${items.length} selected items...`);
-      const results = await downloadDeviceFilesBulk(items, device.serial);
+      const { downloaded: results, failed } = await downloadDeviceFilesBulk(items, device.serial);
       const totalSize = results.reduce((sum, r) => sum + r.size_bytes, 0);
 
       appendHistory(
@@ -492,11 +494,26 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
           })
         )
       );
-      showEphemeralToast(`Saved ${results.length} items (${formatBytes(totalSize)})`);
+      if (failed.length > 0) {
+        showEphemeralToast(`Saved ${results.length} of ${items.length} items (${formatBytes(totalSize)})`);
+        const failedSummary = failed
+          .slice(0, 3)
+          .map((f) => `${f.path.split('/').pop() || f.path}: ${f.error}`)
+          .join('; ');
+        onError(
+          `Downloaded ${results.length} of ${items.length} items (${formatBytes(totalSize)}). ${failed.length} failed: ${failedSummary}${failed.length > 3 ? '…' : ''}`,
+          'BATCH_PARTIAL'
+        );
+      } else {
+        showEphemeralToast(`Saved ${results.length} items (${formatBytes(totalSize)})`);
+      }
       setSelectedPaths(new Set());
       onActivity();
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      onError(
+        err instanceof Error ? err.message : String(err),
+        getErrorCode(err)
+      );
     } finally {
       setTransferring(null);
     }
@@ -505,22 +522,37 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
   const handleBulkDelete = async () => {
     if (!device || transferring || selectedPaths.size === 0) return;
     const targets = entries.filter((e) => selectedPaths.has(e.path));
+    if (targets.length === 0) return;
     setConfirmBulkDelete(false);
     setTransferring(`Deleting ${targets.length} items...`);
-    let deletedCount = 0;
     try {
-      for (const entry of targets) {
-        await deleteDevicePath(entry.path, device.serial);
-        deletedCount += 1;
+      const { deleted, failed } = await deleteDevicePaths(
+        targets.map((e) => e.path),
+        device.serial
+      );
+      if (failed.length > 0) {
+        showEphemeralToast(`Deleted ${deleted.length} of ${targets.length} items`);
+        const failedSummary = failed
+          .slice(0, 3)
+          .map((f) => `${f.path.split('/').pop() || f.path}: ${f.error}`)
+          .join('; ');
+        onError(
+          `Deleted ${deleted.length} of ${targets.length} items. ${failed.length} failed: ${failedSummary}${failed.length > 3 ? '…' : ''}`,
+          'BATCH_PARTIAL'
+        );
+      } else {
+        showEphemeralToast(`Deleted ${deleted.length} items`);
       }
-      showEphemeralToast(`Deleted ${deletedCount} items`);
       setSelectedPaths(new Set());
+      onActivity();
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      onError(
+        err instanceof Error ? err.message : String(err),
+        getErrorCode(err)
+      );
     } finally {
       setTransferring(null);
-      if (deletedCount > 0) {
-        onActivity();
+      if (targets.length > 0) {
         await loadDirectory(currentPath);
       }
     }
@@ -538,7 +570,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
       onActivity();
       await loadDirectory(currentPath);
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      onError(err instanceof Error ? err.message : String(err), getErrorCode(err));
     } finally {
       setTransferring(null);
     }
@@ -554,7 +586,7 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
       onActivity();
       await loadDirectory(currentPath);
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      onError(err instanceof Error ? err.message : String(err), getErrorCode(err));
     } finally {
       setTransferring(null);
     }
@@ -583,15 +615,29 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
   if (!device || device.state !== 'device') {
     return (
       <section className="card-surface rounded-2xl p-4">
-        <div className="subtle-surface flex items-start gap-3 rounded-xl p-3.5">
-          <div className="mt-0.5 rounded-lg bg-amber-500/15 p-2 text-amber-500">
-            <Usb className="h-4 w-4" aria-hidden="true" />
+        <div className="subtle-surface flex items-start gap-3.5 rounded-xl p-4 ring-1 ring-amber-500/15">
+          <div className="mt-0.5 rounded-xl bg-amber-500/15 p-2.5 text-amber-400">
+            <Usb className="h-5 w-5" aria-hidden="true" />
           </div>
           <div className="text-xs leading-relaxed">
-            <p className="font-semibold">Connect an Android device to browse &amp; transfer files</p>
-            <p className="text-muted mt-0.5">
-              Access Phone Memory and external SD cards directly over USB — no Android MTP app required on macOS.
+            <p className="text-sm font-semibold">Connect an Android device to transfer files</p>
+            <p className="text-muted mt-1">
+              Browse Phone Memory and SD cards directly over USB — no MTP app needed.
             </p>
+            <ol className="text-muted mt-2.5 space-y-1">
+              <li className="flex gap-2">
+                <span className="font-semibold text-amber-400">1.</span>
+                Plug in your phone with USB Debugging enabled.
+              </li>
+              <li className="flex gap-2">
+                <span className="font-semibold text-amber-400">2.</span>
+                Approve the USB debugging prompt on the phone.
+              </li>
+              <li className="flex gap-2">
+                <span className="font-semibold text-amber-400">3.</span>
+                Your files will appear here automatically.
+              </li>
+            </ol>
           </div>
         </div>
       </section>
@@ -634,8 +680,11 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
         </div>
       )}
 
-      {/* Top Compact Toolbar */}
-      <div className="flex items-center justify-between gap-2">
+      {/* Sticky Top Compact Toolbar */}
+      <div
+        className="sticky top-0 z-20 -mx-3.5 -mt-3.5 mb-0.5 flex items-center justify-between gap-2 rounded-t-2xl border-b border-current/10 px-3.5 py-2.5"
+        style={{ backgroundColor: 'var(--surface-card)' }}
+      >
         <div className="flex min-w-0 items-center gap-2">
           {!isAtRoot && (
             <button
@@ -931,15 +980,21 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
         </div>
       )}
 
-      {/* Active Transfer Spinner */}
+      {/* Active Transfer Banner */}
       {transferring && (
         <div
           role="status"
           aria-live="polite"
-          className="flex items-center gap-2 rounded-xl bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-500 dark:text-sky-400"
+          className="flex flex-col gap-1.5 rounded-xl bg-sky-500/15 px-3 py-2 text-xs font-medium text-sky-600 dark:text-sky-400"
         >
-          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
-          <span className="truncate">{transferring}</span>
+          <div className="flex items-center gap-2">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            <span className="truncate">{transferring}</span>
+          </div>
+          <div
+            className="progress-indeterminate h-0.5 w-full rounded-full bg-sky-500/20 text-sky-400"
+            aria-hidden="true"
+          />
         </div>
       )}
 

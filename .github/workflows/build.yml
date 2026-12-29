@@ -26,6 +26,14 @@ jobs:
           go-version-file: 'go.mod'
       - name: Build Android agents & desktop binaries
         run: make all
+      - name: Check Go formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
       - name: Go vet & cross-compile check (macOS & Windows)
         run: |
           go vet ./...
@@ -127,6 +135,9 @@ jobs:
         shell: pwsh
         run: |
           ./packaging/windows/build-windows.ps1 -SkipTauri
+
+      - name: Run Go race tests on this platform
+        run: go test -race ./internal/...
 
       - name: Install desktop frontend dependencies
         working-directory: apps/desktop

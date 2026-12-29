@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::{
@@ -14,11 +15,21 @@ use tauri::{
 const DAEMON_ADDR: &str = "127.0.0.1:47192";
 const TRAY_ID: &str = "usbmode-tray";
 
+// Serializes daemon lifecycle commands so the startup thread, React StrictMode
+// double-effects, and rapid button clicks can never spawn competing daemons.
+static DAEMON_OP_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_daemon_lock<T>(f: impl FnOnce() -> T) -> T {
+    let _guard = DAEMON_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 #[derive(Clone)]
 struct DaemonSession {
     token: String,
     token_path: PathBuf,
     log_path: PathBuf,
+    usage_path: PathBuf,
 }
 
 fn generate_session_token() -> String {
@@ -107,6 +118,12 @@ fn init_daemon_session(app: &AppHandle) -> Result<DaemonSession, String> {
 
     let token_path = runtime_dir.join("daemon.token");
     let log_path = runtime_dir.join("daemon.log");
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data dir: {}", e))?;
+    ensure_private_dir(&data_dir)?;
+    let usage_path = data_dir.join("usage.json");
 
     // If our own authenticated daemon is still running (e.g. elevated tunnel after app restart),
     // seamlessly reattach using the existing 0600 token; otherwise rotate to a fresh 256-bit token.
@@ -128,6 +145,7 @@ fn init_daemon_session(app: &AppHandle) -> Result<DaemonSession, String> {
         token,
         token_path,
         log_path,
+        usage_path,
     })
 }
 
@@ -150,14 +168,26 @@ fn daemon_is_authenticated(token: &str) -> bool {
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0u8; 64];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => {
-            let head = String::from_utf8_lossy(&buf[..n]);
-            head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    let mut chunk = [0u8; 64];
+    while buf.len() < 1024 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        _ => false,
     }
+    if buf.is_empty() {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&buf);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
 fn find_daemon_binary(app: &AppHandle) -> Result<PathBuf, String> {
@@ -345,6 +375,8 @@ fn start_user_daemon(app: &AppHandle, session: &DaemonSession) -> Result<String,
         .arg(&session.token_path)
         .arg("--log-file")
         .arg(&session.log_path)
+        .arg("--usage-file")
+        .arg(&session.usage_path)
         .arg("--parent-pid")
         .arg(&parent_pid)
         .stdin(Stdio::null())
@@ -383,11 +415,15 @@ fn get_daemon_token(session: State<'_, DaemonSession>) -> String {
 
 #[tauri::command]
 fn ensure_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<String, String> {
-    start_user_daemon(&app, &session)
+    with_daemon_lock(|| start_user_daemon(&app, &session))
 }
 
 #[tauri::command]
 fn reset_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<String, String> {
+    with_daemon_lock(|| reset_daemon_locked(&app, &session))
+}
+
+fn reset_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<String, String> {
     if daemon_is_authenticated(&session.token) {
         request_daemon_shutdown(&session.token);
         let _ = wait_for_daemon_down(2000);
@@ -405,7 +441,7 @@ fn reset_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<Str
             );
         }
     }
-    start_user_daemon(&app, &session)
+    start_user_daemon(app, session)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -417,10 +453,15 @@ fn sanitize_posix_username(raw: &str) -> String {
 
 #[tauri::command]
 fn elevate_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<String, String> {
-    let bin = find_daemon_binary(&app)?;
+    with_daemon_lock(|| elevate_daemon_locked(&app, &session))
+}
+
+fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<String, String> {
+    let bin = find_daemon_binary(app)?;
     let bin_str = bin.to_string_lossy().to_string();
     let token_path_str = session.token_path.to_string_lossy().to_string();
     let log_path_str = session.log_path.to_string_lossy().to_string();
+    let usage_path_str = session.usage_path.to_string_lossy().to_string();
 
     if daemon_is_authenticated(&session.token) {
         request_daemon_shutdown(&session.token);
@@ -437,12 +478,13 @@ fn elevate_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<S
         let escaped_bin = bin_str.replace('\'', "'\\''");
         let escaped_tok = token_path_str.replace('\'', "'\\''");
         let escaped_log = log_path_str.replace('\'', "'\\''");
+        let escaped_usage = usage_path_str.replace('\'', "'\\''");
         // Apple TN2065: detach background daemon without `nohup` and without redirecting root
         // stdout/stderr into world-writable /tmp (daemon opens --log-file with O_NOFOLLOW 0600).
         // Also cleanly terminate any older stuck elevated usbmode-daemon before binding :47192.
         let shell_cmd = format!(
-            "/usr/bin/pkill -TERM -x usbmode-daemon 2>/dev/null || true; sleep 0.4; /usr/bin/pkill -KILL -x usbmode-daemon 2>/dev/null || true; sleep 0.1; SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
-            user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, parent_pid
+            "/usr/bin/pkill -TERM -x usbmode-daemon 2>/dev/null || true; sleep 0.4; /usr/bin/pkill -KILL -x usbmode-daemon 2>/dev/null || true; sleep 0.1; SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --usage-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
+            user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, escaped_usage, parent_pid
         );
         let applescript = format!(
             "do shell script \"{}\" with administrator privileges",
@@ -456,7 +498,7 @@ fn elevate_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<S
             .map_err(|e| format!("Failed to invoke macOS admin prompt: {}", e))?;
 
         if !status.success() {
-            let _ = start_user_daemon(&app, &session);
+            let _ = start_user_daemon(app, session);
             return Err("Administrator authorization was cancelled.".into());
         }
     }
@@ -467,9 +509,10 @@ fn elevate_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<S
         let escaped_bin = bin_str.replace('\'', "'\\''");
         let escaped_tok = token_path_str.replace('\'', "'\\''");
         let escaped_log = log_path_str.replace('\'', "'\\''");
+        let escaped_usage = usage_path_str.replace('\'', "'\\''");
         let shell_cmd = format!(
-            "pkill -TERM -x usbmode-daemon 2>/dev/null || true; sleep 0.4; pkill -KILL -x usbmode-daemon 2>/dev/null || true; sleep 0.1; SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
-            user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, parent_pid
+            "pkill -TERM -x usbmode-daemon 2>/dev/null || true; sleep 0.4; pkill -KILL -x usbmode-daemon 2>/dev/null || true; sleep 0.1; SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --usage-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
+            user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, escaped_usage, parent_pid
         );
         let status = Command::new("/usr/bin/pkexec")
             .arg("/bin/sh")
@@ -479,7 +522,7 @@ fn elevate_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<S
             .map_err(|e| format!("Failed to invoke pkexec: {}", e))?;
 
         if !status.success() {
-            let _ = start_user_daemon(&app, &session);
+            let _ = start_user_daemon(app, session);
             return Err("Administrator authorization was cancelled.".into());
         }
     }
@@ -497,11 +540,12 @@ fn elevate_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<S
                 .replace('\u{201B}', "''")
         };
         let ps_cmd = format!(
-            "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command',\"Stop-Process -Name usbmode-daemon -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 350; Start-Process -FilePath '{}' -ArgumentList '--addr','{}','--token-file','{}','--log-file','{}','--parent-pid','{}' -WindowStyle Hidden\" -Verb RunAs -WindowStyle Hidden",
+            "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command',\"Stop-Process -Name usbmode-daemon -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 350; Start-Process -FilePath '{}' -ArgumentList '--addr','{}','--token-file','{}','--log-file','{}','--usage-file','{}','--parent-pid','{}' -WindowStyle Hidden\" -Verb RunAs -WindowStyle Hidden",
             escape_ps(&bin_str),
             DAEMON_ADDR,
             escape_ps(&token_path_str),
             escape_ps(&log_path_str),
+            escape_ps(&usage_path_str),
             parent_pid,
         );
         let status = Command::new("powershell.exe")
@@ -511,7 +555,7 @@ fn elevate_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<S
             .map_err(|e| format!("Failed to invoke Windows UAC prompt: {}", e))?;
 
         if !status.success() {
-            let _ = start_user_daemon(&app, &session);
+            let _ = start_user_daemon(app, session);
             return Err("Administrator authorization (UAC) was cancelled.".into());
         }
     }
@@ -529,7 +573,7 @@ fn elevate_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<S
             .trim()
             .to_string();
         // Recover user-level daemon so UI stays responsive
-        let _ = start_user_daemon(&app, &session);
+        let _ = start_user_daemon(app, session);
         if log_tail.is_empty() {
             Err("Elevated usbmode-daemon failed to start (ensure wintun.dll is present on Windows or check the daemon log)".into())
         } else {
@@ -719,7 +763,9 @@ pub fn run() {
             let _ = setup_tray(&handle, session.token.clone());
             // Best-effort auto-start authenticated daemon in background when desktop app opens
             std::thread::spawn(move || {
-                let _ = start_user_daemon(&handle, &session);
+                with_daemon_lock(|| {
+                    let _ = start_user_daemon(&handle, &session);
+                });
             });
             Ok(())
         })

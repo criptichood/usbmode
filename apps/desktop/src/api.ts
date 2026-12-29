@@ -1,13 +1,50 @@
 import type {
+  BatchFailure,
+  BulkDeleteResponse,
   BulkDownloadItem,
+  BulkDownloadResponse,
   FileListResponse,
   LogEntry,
   StatusSnapshot,
   TransferResult,
   TunnelMode,
+  UsageData,
+  UsageSession,
 } from './types';
 
-export const DAEMON_URL = 'http://127.0.0.1:47192';
+const viteEnvUrl = (
+  import.meta as unknown as { env?: Record<string, string | undefined> }
+).env?.VITE_DAEMON_URL;
+export const DAEMON_URL = viteEnvUrl?.replace(/\/$/, '') || 'http://127.0.0.1:47192';
+
+export class ApiError extends Error {
+  code?: string;
+
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+  }
+}
+
+export function getErrorCode(err: unknown): string | undefined {
+  if (err && typeof err === 'object' && 'code' in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === 'string' && code) return code;
+  }
+  return undefined;
+}
+
+function parseBatchFailures(raw: unknown): BatchFailure[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+    .map((item) => ({
+      path: typeof item.path === 'string' ? item.path : '',
+      error: typeof item.error === 'string' ? item.error : 'Unknown error',
+      code: typeof item.code === 'string' ? item.code : undefined,
+    }));
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -67,8 +104,14 @@ async function parseJsonOrError(res: Response, fallbackMsg: string): Promise<Rec
     }
   }
   if (!res.ok) {
-    const errMsg = typeof parsed.error === 'string' && parsed.error ? parsed.error : text.trim();
-    throw new Error(errMsg || `${fallbackMsg} (${res.status})`);
+    const errMsg =
+      (typeof parsed.error === 'string' && parsed.error) ||
+      (parsed.error && typeof parsed.error === 'object' && typeof (parsed.error as { message?: unknown }).message === 'string'
+        ? (parsed.error as { message: string }).message
+        : '') ||
+      text.trim();
+    const code = typeof parsed.code === 'string' && parsed.code ? parsed.code : undefined;
+    throw new ApiError(errMsg || `${fallbackMsg} (${res.status})`, code);
   }
   return parsed;
 }
@@ -239,6 +282,42 @@ export async function fetchLogs(): Promise<LogEntry[]> {
   return Array.isArray(data.logs) ? (data.logs as LogEntry[]) : [];
 }
 
+function normalizeUsageSession(raw: unknown): UsageSession | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const s = raw as Record<string, unknown>;
+  if (typeof s.id !== 'string') return null;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  return {
+    id: s.id,
+    device_serial: typeof s.device_serial === 'string' ? s.device_serial : undefined,
+    device_model: typeof s.device_model === 'string' ? s.device_model : undefined,
+    mode: typeof s.mode === 'string' ? s.mode : 'tun',
+    started_at: num(s.started_at),
+    ended_at: num(s.ended_at),
+    duration_sec: num(s.duration_sec),
+    rx_bytes: num(s.rx_bytes),
+    tx_bytes: num(s.tx_bytes),
+    active: s.active === true ? true : undefined,
+  };
+}
+
+export async function fetchUsage(): Promise<UsageData> {
+  const res = await fetch(`${DAEMON_URL}/api/usage`, {
+    headers: await daemonHeaders(),
+    signal: timeoutSignal(10_000),
+  });
+  const data = await parseJsonOrError(res, 'Failed to fetch data usage');
+  const sessions = Array.isArray(data.sessions)
+    ? data.sessions.map(normalizeUsageSession).filter((s): s is UsageSession => s !== null)
+    : [];
+  return {
+    sessions,
+    active: normalizeUsageSession(data.active) ?? undefined,
+    total_rx_bytes: typeof data.total_rx_bytes === 'number' ? data.total_rx_bytes : undefined,
+    total_tx_bytes: typeof data.total_tx_bytes === 'number' ? data.total_tx_bytes : undefined,
+  };
+}
+
 export async function refreshDevices(): Promise<void> {
   const res = await fetch(`${DAEMON_URL}/api/devices?refresh=1`, {
     headers: await daemonHeaders(),
@@ -359,7 +438,7 @@ export async function downloadDeviceFile(
 export async function downloadDeviceFilesBulk(
   items: BulkDownloadItem[],
   serial?: string
-): Promise<TransferResult[]> {
+): Promise<BulkDownloadResponse> {
   const res = await fetch(`${DAEMON_URL}/api/files/download-bulk`, {
     method: 'POST',
     headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
@@ -369,7 +448,10 @@ export async function downloadDeviceFilesBulk(
     }),
   });
   const data = await parseJsonOrError(res, 'Bulk download failed');
-  return Array.isArray(data.downloaded) ? (data.downloaded as TransferResult[]) : [];
+  return {
+    downloaded: Array.isArray(data.downloaded) ? (data.downloaded as TransferResult[]) : [],
+    failed: parseBatchFailures(data.failed),
+  };
 }
 
 export async function createDeviceFolder(remotePath: string, serial?: string): Promise<void> {
@@ -388,4 +470,22 @@ export async function deleteDevicePath(remotePath: string, serial?: string): Pro
     body: JSON.stringify({ serial: serial || '', path: remotePath }),
   });
   await parseJsonOrError(res, 'Delete failed');
+}
+
+export async function deleteDevicePaths(
+  paths: string[],
+  serial?: string
+): Promise<BulkDeleteResponse> {
+  const res = await fetch(`${DAEMON_URL}/api/files/delete-bulk`, {
+    method: 'POST',
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ serial: serial || '', paths }),
+  });
+  const data = await parseJsonOrError(res, 'Delete failed');
+  return {
+    deleted: Array.isArray(data.deleted)
+      ? data.deleted.filter((p): p is string => typeof p === 'string')
+      : [],
+    failed: parseBatchFailures(data.failed),
+  };
 }

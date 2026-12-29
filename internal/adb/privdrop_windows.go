@@ -21,6 +21,10 @@ func mkdirAsRealUser(dir string) error {
 	return os.MkdirAll(dir, 0o755)
 }
 
+func chownToRealUser(_ string) error {
+	return nil
+}
+
 func isForbiddenSystemPath(resolved string) bool {
 	lower := strings.ToLower(filepath.Clean(resolved))
 	// Reject UNC network paths (\\server\share)

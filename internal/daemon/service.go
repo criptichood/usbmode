@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,23 +56,25 @@ type LogEntry struct {
 
 // StatusSnapshot is the full daemon status payload returned by /api/status and SSE events.
 type StatusSnapshot struct {
-	Version      string           `json:"version"`
-	PID          int              `json:"pid"`
+	Version       string           `json:"version"`
+	PID           int              `json:"pid"`
 	OS            string           `json:"os"`
 	Arch          string           `json:"arch"`
 	Elevated      bool             `json:"elevated"`
 	AutoReconnect bool             `json:"auto_reconnect"`
 	State         ConnectionState  `json:"state"`
-	Mode         tunnel.Mode      `json:"mode"`
-	Device       *adb.Device      `json:"device,omitempty"`
-	TUNInterface string           `json:"tun_interface,omitempty"`
-	ListenAddr   string           `json:"listen_addr,omitempty"`
-	ConnectedAt  int64            `json:"connected_at,omitempty"`
-	UptimeSec    int64            `json:"uptime_sec"`
-	LastError    string           `json:"last_error,omitempty"`
-	Metrics      metrics.Snapshot `json:"metrics"`
-	History      []SpeedPoint     `json:"history"`
-	Devices      []adb.Device     `json:"devices"`
+	Mode          tunnel.Mode      `json:"mode"`
+	Device        *adb.Device      `json:"device,omitempty"`
+	TUNInterface  string           `json:"tun_interface,omitempty"`
+	ListenAddr    string           `json:"listen_addr,omitempty"`
+	ConnectedAt   int64            `json:"connected_at,omitempty"`
+	UptimeSec     int64            `json:"uptime_sec"`
+	LastError     string           `json:"last_error,omitempty"`
+	LastErrorCode string           `json:"last_error_code,omitempty"`
+	AdbError      string           `json:"adb_error,omitempty"`
+	Metrics       metrics.Snapshot `json:"metrics"`
+	History       []SpeedPoint     `json:"history"`
+	Devices       []adb.Device     `json:"devices"`
 }
 
 // ConnectRequest configures a tunnel connection initiated over IPC.
@@ -87,6 +90,7 @@ type ConnectRequest struct {
 type Service struct {
 	adbPath  string
 	elevated bool
+	usage    *UsageStore
 
 	adbMu     sync.Mutex
 	adbClient *adb.Client
@@ -102,11 +106,18 @@ type Service struct {
 	closed         bool
 	connectedAt    time.Time
 	lastError      string
+	lastErrorCode  string
+	adbError       string
 	lastMetrics    metrics.Snapshot
 	history        []SpeedPoint
 	devices        []adb.Device
 	logs           []LogEntry
 	nextLogID      uint64
+
+	// Auto-reconnect backoff so a persistent failure (e.g. phone authorized but
+	// agent cannot start) does not hammer adb or flood the error log every poll tick.
+	reconnectAttempts int
+	nextReconnectAt   time.Time
 
 	subMu       sync.Mutex
 	subscribers map[chan StatusSnapshot]struct{}
@@ -120,11 +131,12 @@ type Service struct {
 }
 
 // NewService creates a new USBMode daemon controller and starts background device/telemetry loops.
-func NewService(adbPath string) *Service {
+func NewService(adbPath string, usage *UsageStore) *Service {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Service{
 		adbPath:       adbPath,
 		elevated:      osnet.CheckPrivileges() == nil,
+		usage:         usage,
 		state:         StateDisconnected,
 		mode:          tunnel.ModeTUN,
 		autoReconnect: true,
@@ -139,8 +151,10 @@ func NewService(adbPath string) *Service {
 	}
 
 	s.addLog("info", fmt.Sprintf("usbmode-daemon %s started (os=%s/%s elevated=%v)", DaemonVersion, runtime.GOOS, runtime.GOARCH, s.isElevated()))
-	s.refreshDevices()
 
+	// Device discovery runs inside devicePollLoop instead of synchronously here so a slow
+	// or missing adb never delays the HTTP API becoming ready (which previously could make
+	// the desktop app time out waiting for the daemon at startup).
 	s.wg.Add(2)
 	go s.telemetryLoop()
 	go s.devicePollLoop()
@@ -223,6 +237,10 @@ func ValidateConnectRequest(req ConnectRequest) error {
 
 // Connect establishes a new USBMode tunnel (TUN or Proxy) to the selected Android device.
 func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapshot, error) {
+	return s.connect(ctx, req, false)
+}
+
+func (s *Service) connect(ctx context.Context, req ConnectRequest, quietFailure bool) (StatusSnapshot, error) {
 	if req.Mode == "" {
 		if s.isElevated() {
 			req.Mode = tunnel.ModeTUN
@@ -257,6 +275,7 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 	s.lastConnectReq = req
 	s.wantReconnect = false
 	s.lastError = ""
+	s.lastErrorCode = ""
 	s.history = s.history[:0]
 	s.connectCancel = cancel
 	s.mu.Unlock()
@@ -285,14 +304,16 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 			if errors.Is(err, context.Canceled) {
 				s.state = StateDisconnected
 				s.lastError = ""
+				s.lastErrorCode = ""
 			} else {
 				s.state = StateError
 				s.lastError = err.Error()
+				s.lastErrorCode = classifyError(err)
 			}
 		}
 		snap := s.snapshotLocked()
 		s.mu.Unlock()
-		if !errors.Is(err, context.Canceled) {
+		if !errors.Is(err, context.Canceled) && !quietFailure {
 			s.addLog("error", fmt.Sprintf("Connect failed: %v", err))
 		}
 		s.broadcast()
@@ -307,14 +328,20 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 		eng.Close()
 		return snap, errors.New("connection cancelled during startup")
 	}
+	connectedAt := time.Now()
 	s.engine = eng
 	s.state = StateConnected
 	s.mode = eng.Mode()
-	s.connectedAt = time.Now()
+	s.connectedAt = connectedAt
 	s.lastError = ""
-	s.lastMetrics = metrics.Snapshot{Timestamp: time.Now()}
+	s.lastErrorCode = ""
+	s.reconnectAttempts = 0
+	s.nextReconnectAt = time.Time{}
+	s.lastMetrics = metrics.Snapshot{Timestamp: connectedAt}
 	snap := s.snapshotLocked()
 	s.mu.Unlock()
+
+	s.usage.StartSession(dev.Serial, dev.Model, string(eng.Mode()), connectedAt)
 
 	if eng.Mode() == tunnel.ModeTUN {
 		s.addLog("info", fmt.Sprintf("Connected to %s (%s) — Virtual NIC %s active (VPN=%v)", dev.Model, dev.Serial, eng.TUNInterface(), dev.VPNActive))
@@ -326,6 +353,7 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 	// Watch for unexpected USB disconnect / agent exit.
 	go func(active *tunnel.Engine) {
 		<-active.Closed()
+		endSnap := active.Metrics().Sample()
 		s.mu.Lock()
 		if s.engine == active {
 			wasDisconnecting := s.state == StateDisconnecting
@@ -334,11 +362,13 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 			s.connectedAt = time.Time{}
 			if !wasDisconnecting {
 				s.lastError = "USB device disconnected or agent stopped"
+				s.lastErrorCode = ErrCodeDeviceDisconnected
 				if s.autoReconnect {
 					s.wantReconnect = true
 				}
 			}
 			s.mu.Unlock()
+			s.usage.FinishSession(endSnap.BytesRxTotal, endSnap.BytesTxTotal, time.Now())
 			if !wasDisconnecting {
 				if s.AutoReconnectEnabled() {
 					s.addLog("warn", "Tunnel closed unexpectedly — waiting for USB device to reconnect automatically")
@@ -347,7 +377,7 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 				}
 			}
 			s.broadcast()
-			s.refreshDevices()
+			s.refreshDevices(true)
 			return
 		}
 		s.mu.Unlock()
@@ -360,12 +390,15 @@ func (s *Service) Connect(ctx context.Context, req ConnectRequest) (StatusSnapsh
 func (s *Service) Disconnect() error {
 	s.mu.Lock()
 	s.wantReconnect = false
+	s.reconnectAttempts = 0
+	s.nextReconnectAt = time.Time{}
 	cancelConnect := s.connectCancel
 	eng := s.engine
 	if eng == nil {
 		if s.state == StateError || s.state == StateConnecting {
 			s.state = StateDisconnected
 			s.lastError = ""
+			s.lastErrorCode = ""
 		}
 		s.mu.Unlock()
 		if cancelConnect != nil {
@@ -384,6 +417,8 @@ func (s *Service) Disconnect() error {
 	s.broadcast()
 
 	eng.Close()
+	endSnap := eng.Metrics().Sample()
+	s.usage.FinishSession(endSnap.BytesRxTotal, endSnap.BytesTxTotal, time.Now())
 
 	s.mu.Lock()
 	if s.engine == eng {
@@ -392,6 +427,7 @@ func (s *Service) Disconnect() error {
 	s.state = StateDisconnected
 	s.connectedAt = time.Time{}
 	s.lastError = ""
+	s.lastErrorCode = ""
 	s.mu.Unlock()
 
 	s.addLog("info", "Disconnected cleanly.")
@@ -430,7 +466,7 @@ func (s *Service) Status() StatusSnapshot {
 // Devices returns the latest polled USB devices list (refreshing immediately if requested).
 func (s *Service) Devices(refresh bool) []adb.Device {
 	if refresh {
-		s.refreshDevices()
+		s.refreshDevices(true)
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -446,6 +482,11 @@ func (s *Service) Logs() []LogEntry {
 	out := make([]LogEntry, len(s.logs))
 	copy(out, s.logs)
 	return out
+}
+
+// Usage returns the persisted data-usage snapshot including the live active session.
+func (s *Service) Usage() UsageSnapshot {
+	return s.usage.Snapshot()
 }
 
 // Subscribe registers a listener channel for real-time status & telemetry snapshots.
@@ -490,6 +531,7 @@ func (s *Service) telemetryLoop() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
+	ticks := 0
 
 	for {
 		select {
@@ -499,8 +541,9 @@ func (s *Service) telemetryLoop() {
 			s.mu.Lock()
 			eng := s.engine
 			connected := eng != nil && s.state == StateConnected
+			var snap metrics.Snapshot
 			if connected {
-				snap := eng.Metrics().Sample()
+				snap = eng.Metrics().Sample()
 				s.lastMetrics = snap
 				pt := SpeedPoint{
 					Timestamp:     snap.Timestamp.UnixMilli(),
@@ -517,6 +560,11 @@ func (s *Service) telemetryLoop() {
 			}
 			s.mu.Unlock()
 			if connected {
+				ticks++
+				s.usage.UpdateActive(snap.BytesRxTotal, snap.BytesTxTotal, time.Now())
+				if ticks%30 == 0 {
+					s.usage.Flush()
+				}
 				s.broadcast()
 			}
 		}
@@ -525,15 +573,28 @@ func (s *Service) telemetryLoop() {
 
 func (s *Service) devicePollLoop() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(2500 * time.Millisecond)
+	if client, err := s.getADBClient(); err == nil {
+		ctx, cancel := context.WithTimeout(s.baseCtx, 3*time.Second)
+		if n := client.RemoveStaleForwards(ctx); n > 0 {
+			s.addLog("info", fmt.Sprintf("Cleaned up %d stale ADB port forward(s)", n))
+		}
+		cancel()
+	}
+	if s.refreshDevices(true) {
+		s.broadcast()
+	}
+	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 
+	pollCount := 0
 	for {
 		select {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			if s.refreshDevices() {
+			pollCount++
+			// Full enrichment (VPN state + ABI) every other tick; lightweight listing in between.
+			if s.refreshDevices(pollCount%2 == 0) {
 				s.broadcast()
 			}
 			s.maybeAutoReconnect()
@@ -541,10 +602,29 @@ func (s *Service) devicePollLoop() {
 	}
 }
 
+func reconnectBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	// 3s, 6s, 12s, 24s, then capped at 30s.
+	shift := attempt - 1
+	if shift > 4 {
+		shift = 4
+	}
+	delay := 3 * time.Second * time.Duration(1<<shift)
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	return delay
+}
+
 func (s *Service) maybeAutoReconnect() {
 	s.mu.RLock()
-	shouldTry := s.autoReconnect && s.wantReconnect && (s.state == StateDisconnected || s.state == StateError)
+	shouldTry := s.autoReconnect && s.wantReconnect &&
+		(s.state == StateDisconnected || s.state == StateError) &&
+		!time.Now().Before(s.nextReconnectAt)
 	req := s.lastConnectReq
+	attempts := s.reconnectAttempts
 	var matched bool
 	for _, d := range s.devices {
 		if d.State != "device" {
@@ -557,31 +637,69 @@ func (s *Service) maybeAutoReconnect() {
 	}
 	s.mu.RUnlock()
 
-	if !shouldTry || !matched {
+	if !matched {
+		// Device is absent or unauthorized; reset backoff so replugging retries promptly.
+		s.mu.Lock()
+		if s.autoReconnect && s.wantReconnect && s.reconnectAttempts > 0 {
+			s.reconnectAttempts = 0
+			s.nextReconnectAt = time.Time{}
+		}
+		s.mu.Unlock()
+		return
+	}
+	if !shouldTry {
 		return
 	}
 
-	s.addLog("info", "USB device re-detected — auto-reconnecting tunnel...")
-	if _, err := s.Connect(s.baseCtx, req); err != nil {
-		// Keep wantReconnect true so subsequent polls can retry once the device settles.
+	if attempts == 0 {
+		s.addLog("info", "USB device re-detected — auto-reconnecting tunnel...")
+	}
+	if _, err := s.connect(s.baseCtx, req, attempts > 0); err != nil {
 		s.mu.Lock()
-		if s.autoReconnect && !s.closed {
+		// Only re-arm when the attempt genuinely failed (not when the user clicked
+		// Disconnect or the daemon is shutting down, both of which cancel the context).
+		if s.autoReconnect && !s.closed && s.state == StateError && !errors.Is(err, context.Canceled) {
 			s.wantReconnect = true
+			s.reconnectAttempts++
+			s.nextReconnectAt = time.Now().Add(reconnectBackoff(s.reconnectAttempts))
 		}
 		s.mu.Unlock()
 	}
 }
 
-func (s *Service) refreshDevices() bool {
+func (s *Service) refreshDevices(full bool) bool {
 	client, err := s.getADBClient()
 	if err != nil {
-		return false
+		return s.recordAdbError(fmt.Sprintf("ADB unavailable: %v", err))
 	}
 	ctx, cancel := context.WithTimeout(s.baseCtx, 4*time.Second)
 	defer cancel()
 
-	list, err := client.ListDevices(ctx)
+	var list []adb.Device
+	if full {
+		list, err = client.ListDevices(ctx)
+	} else {
+		list, err = client.ListDevicesLight(ctx)
+		if err == nil {
+			// Preserve previously discovered ABI / VPN state across lightweight polls.
+			s.mu.RLock()
+			prev := make(map[string]adb.Device, len(s.devices))
+			for _, d := range s.devices {
+				prev[d.Serial] = d
+			}
+			s.mu.RUnlock()
+			for i := range list {
+				if old, ok := prev[list[i].Serial]; ok {
+					list[i].ABI = old.ABI
+					list[i].VPNActive = old.VPNActive
+				}
+			}
+		}
+	}
 	if err != nil {
+		if s.baseCtx.Err() == nil {
+			return s.recordAdbError(fmt.Sprintf("ADB device scan failed: %v", err))
+		}
 		return false
 	}
 	if list == nil {
@@ -589,14 +707,33 @@ func (s *Service) refreshDevices() bool {
 	}
 
 	s.mu.Lock()
-	changed := !devicesEqual(s.devices, list)
+	changed := !devicesEqual(s.devices, list) || s.adbError != ""
 	s.devices = list
+	s.adbError = ""
+	s.mu.Unlock()
+	return changed
+}
+
+// recordAdbError stores the current ADB failure for UI display and logs it once
+// (duplicate consecutive log lines are collapsed by addLog).
+func (s *Service) recordAdbError(logMsg string) bool {
+	s.addLog("warn", logMsg)
+	errMsg := strings.TrimPrefix(strings.TrimPrefix(logMsg, "ADB unavailable: "), "ADB device scan failed: ")
+	s.mu.Lock()
+	changed := s.adbError != errMsg
+	s.adbError = errMsg
 	s.mu.Unlock()
 	return changed
 }
 
 func (s *Service) addLog(level, msg string) {
 	s.mu.Lock()
+	// Collapse consecutive identical entries (e.g. repeated auto-reconnect failures)
+	// instead of filling the 200-entry ring buffer with duplicates.
+	if n := len(s.logs); n > 0 && s.logs[n-1].Level == level && s.logs[n-1].Message == msg {
+		s.mu.Unlock()
+		return
+	}
 	s.nextLogID++
 	entry := LogEntry{
 		ID:        s.nextLogID,
@@ -627,11 +764,13 @@ func (s *Service) snapshotLocked() StatusSnapshot {
 		Elevated:      s.isElevated(),
 		AutoReconnect: s.autoReconnect,
 		State:         s.state,
-		Mode:      s.mode,
-		LastError: s.lastError,
-		Metrics:   s.lastMetrics,
-		History:   history,
-		Devices:   devices,
+		Mode:          s.mode,
+		LastError:     s.lastError,
+		LastErrorCode: s.lastErrorCode,
+		AdbError:      s.adbError,
+		Metrics:       s.lastMetrics,
+		History:       history,
+		Devices:       devices,
 	}
 	if s.engine != nil {
 		dev := s.engine.Device()

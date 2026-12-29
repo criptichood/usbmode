@@ -39,6 +39,7 @@ export interface LogEntry {
   timestamp: number;
   level: 'info' | 'warn' | 'error' | string;
   message: string;
+  code?: string;
 }
 
 export interface StatusSnapshot {
@@ -56,6 +57,8 @@ export interface StatusSnapshot {
   connected_at?: number;
   uptime_sec: number;
   last_error?: string;
+  last_error_code?: string;
+  adb_error?: string;
   metrics: MetricsSnapshot;
   history: SpeedPoint[];
   devices: AndroidDevice[];
@@ -99,4 +102,40 @@ export interface BulkDownloadItem {
   remote_path: string;
   local_dir?: string;
   local_path?: string;
+}
+
+export interface BatchFailure {
+  path: string;
+  error: string;
+  code?: string;
+}
+
+export interface BulkDownloadResponse {
+  downloaded: TransferResult[];
+  failed: BatchFailure[];
+}
+
+export interface BulkDeleteResponse {
+  deleted: string[];
+  failed: BatchFailure[];
+}
+
+export interface UsageSession {
+  id: string;
+  device_serial?: string;
+  device_model?: string;
+  mode: string;
+  started_at: number;
+  ended_at: number;
+  duration_sec: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  active?: boolean;
+}
+
+export interface UsageData {
+  sessions: UsageSession[];
+  active?: UsageSession;
+  total_rx_bytes?: number;
+  total_tx_bytes?: number;
 }

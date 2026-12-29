@@ -1,6 +1,9 @@
 package osnet
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+)
 
 const (
 	// DefaultLocalIP and DefaultPeerIP use RFC 2544 benchmark space (198.18.0.0/15)
@@ -43,14 +46,20 @@ func (c Config) WithDefaults() Config {
 type RouteHandle struct {
 	IfaceName string
 	cleanup   func() error
+	once      sync.Once
+	err       error
 }
 
 // Teardown removes USBMode routes and DNS configuration cleanly.
+// Safe to call multiple times; the underlying cleanup runs at most once.
 func (h *RouteHandle) Teardown() error {
 	if h == nil || h.cleanup == nil {
 		return nil
 	}
-	return h.cleanup()
+	h.once.Do(func() {
+		h.err = h.cleanup()
+	})
+	return h.err
 }
 
 // PrivilegeError indicates TUN mode needs elevated permissions.

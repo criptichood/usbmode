@@ -36,6 +36,7 @@ func NewServer(addr string, svc *Service, authToken string, onShutdown func()) *
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/devices", s.handleDevices)
 	mux.HandleFunc("/api/logs", s.handleLogs)
+	mux.HandleFunc("/api/usage", s.handleUsage)
 	mux.HandleFunc("/api/connect", s.handleConnect)
 	mux.HandleFunc("/api/disconnect", s.handleDisconnect)
 	mux.HandleFunc("/api/settings", s.handleSettings)
@@ -46,6 +47,7 @@ func NewServer(addr string, svc *Service, authToken string, onShutdown func()) *
 	mux.HandleFunc("/api/files/download-bulk", s.handleDownloadBulk)
 	mux.HandleFunc("/api/files/mkdir", s.handleMakeDir)
 	mux.HandleFunc("/api/files/delete", s.handleDeleteFile)
+	mux.HandleFunc("/api/files/delete-bulk", s.handleDeleteBulk)
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.HandleFunc("/api/shutdown", s.handleShutdown)
 
@@ -75,7 +77,7 @@ func (s *Server) withLocalSecurity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 1. Block DNS rebinding via strict Host validation.
 		if !isAllowedLocalHost(r.Host) {
-			http.Error(w, "forbidden host", http.StatusForbidden)
+			writeAPIError(w, http.StatusForbidden, ErrCodeDaemonForbidden, "forbidden host")
 			return
 		}
 
@@ -83,7 +85,7 @@ func (s *Server) withLocalSecurity(next http.Handler) http.Handler {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			if !isAllowedLocalOrigin(origin) {
-				http.Error(w, "forbidden origin", http.StatusForbidden)
+				writeAPIError(w, http.StatusForbidden, ErrCodeDaemonForbidden, "forbidden origin")
 				return
 			}
 			w.Header().Set("Access-Control-Allow-Origin", origin)
@@ -102,12 +104,12 @@ func (s *Server) withLocalSecurity(next http.Handler) http.Handler {
 			auth := r.Header.Get("Authorization")
 			const prefix = "Bearer "
 			if !strings.HasPrefix(auth, prefix) {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				writeAPIError(w, http.StatusUnauthorized, ErrCodeDaemonUnauthorized, "unauthorized")
 				return
 			}
 			provided := auth[len(prefix):]
 			if subtle.ConstantTimeCompare([]byte(provided), []byte(s.authToken)) != 1 {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				writeAPIError(w, http.StatusUnauthorized, ErrCodeDaemonUnauthorized, "unauthorized")
 				return
 			}
 		}
@@ -117,7 +119,7 @@ func (s *Server) withLocalSecurity(next http.Handler) http.Handler {
 			ct := r.Header.Get("Content-Type")
 			mediaType, _, err := mime.ParseMediaType(ct)
 			if err != nil || mediaType != "application/json" {
-				http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+				writeAPIError(w, http.StatusUnsupportedMediaType, ErrCodeInvalidRequest, "Content-Type must be application/json")
 				return
 			}
 		}
@@ -216,16 +218,24 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "GET required")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.svc.Usage())
+}
+
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "POST required")
 		return
 	}
 	var req ConnectRequest
 	if r.Body != nil && r.ContentLength != 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON request body"})
+			writeAPIError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid JSON request body")
 			return
 		}
 	}
@@ -233,6 +243,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"error":  err.Error(),
+			"code":   classifyError(err),
 			"status": snap,
 		})
 		return
@@ -242,7 +253,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "POST required")
 		return
 	}
 	_ = s.svc.Disconnect()
@@ -251,7 +262,7 @@ func (s *Server) handleDisconnect(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "POST required")
 		return
 	}
 	var payload struct {
@@ -259,7 +270,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON settings body"})
+		writeAPIError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "invalid JSON settings body")
 		return
 	}
 	if payload.AutoReconnect != nil {
@@ -272,13 +283,16 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		writeAPIError(w, http.StatusInternalServerError, ErrCodeOperationFailed, "streaming unsupported")
 		return
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+
+	// Bound each SSE write so a stalled client cannot pin this goroutine forever.
+	rc := http.NewResponseController(w)
 
 	ch, unsub := s.svc.Subscribe()
 	defer unsub()
@@ -296,17 +310,19 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
+			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if _, err := fmt.Fprintf(w, "event: status\ndata: %s\n\n", payload); err != nil {
 				return
 			}
 			flusher.Flush()
+			_ = rc.SetWriteDeadline(time.Time{})
 		}
 	}
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "POST required")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "shutting down"})

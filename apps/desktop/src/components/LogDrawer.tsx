@@ -141,6 +141,11 @@ export function LogDrawer({
                             : ''
                       }
                     >
+                      {entry.code && (
+                        <span className="mr-1.5 inline-block rounded bg-current/10 px-1 py-0.5 align-middle font-sans text-[9px] font-semibold tracking-wide">
+                          {entry.code}
+                        </span>
+                      )}
                       {entry.message}
                     </span>
                   </li>

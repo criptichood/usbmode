@@ -2,6 +2,7 @@ import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
 import App from './App';
+import { ErrorAlert } from './components/ErrorAlert';
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -21,17 +22,18 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
   render() {
     if (this.state.error) {
       return (
-        <div className="flex min-h-screen flex-col items-center justify-center p-6 text-center">
-          <h1 className="text-base font-bold text-rose-500">USBMode UI Error</h1>
-          <p className="text-muted mt-2 max-w-sm font-mono text-xs break-words">
-            {this.state.error.message}
-          </p>
+        <div className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center gap-4 p-6">
+          <div className="w-full">
+            <ErrorAlert
+              rawError={this.state.error.message || 'The interface hit an unexpected error.'}
+            />
+          </div>
           <button
             type="button"
             onClick={() => window.location.reload()}
-            className="mt-4 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950"
+            className="rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
           >
-            Reload
+            Reload USBMode
           </button>
         </div>
       );

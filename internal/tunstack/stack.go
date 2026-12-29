@@ -49,6 +49,7 @@ func Start(session *yamux.Session, tracker *metrics.Tracker, tunName string, mtu
 	handler := &yamuxTransportHandler{
 		session: session,
 		tracker: tracker,
+		limiter: make(chan struct{}, protocol.DefaultMaxStreams),
 	}
 
 	netStk, err := core.CreateStack(&core.Config{
@@ -107,17 +108,44 @@ func (s *Stack) Close() {
 type yamuxTransportHandler struct {
 	session *yamux.Session
 	tracker *metrics.Tracker
+	limiter chan struct{}
 }
 
 // HandleTCP MUST return immediately so gVisor's TCP forwarder completes the handshake
 // and continues dispatching packets for other connections.
 func (h *yamuxTransportHandler) HandleTCP(conn adapter.TCPConn) {
-	go h.serveTCP(conn)
+	if h.limiter != nil {
+		select {
+		case h.limiter <- struct{}{}:
+		default:
+			_ = conn.Close()
+			return
+		}
+	}
+	go func() {
+		if h.limiter != nil {
+			defer func() { <-h.limiter }()
+		}
+		h.serveTCP(conn)
+	}()
 }
 
 // HandleUDP MUST return immediately so gVisor's UDP forwarder never blocks packet dispatch.
 func (h *yamuxTransportHandler) HandleUDP(conn adapter.UDPConn) {
-	go h.serveUDP(conn)
+	if h.limiter != nil {
+		select {
+		case h.limiter <- struct{}{}:
+		default:
+			_ = conn.Close()
+			return
+		}
+	}
+	go func() {
+		if h.limiter != nil {
+			defer func() { <-h.limiter }()
+		}
+		h.serveUDP(conn)
+	}()
 }
 
 func (h *yamuxTransportHandler) serveTCP(conn adapter.TCPConn) {

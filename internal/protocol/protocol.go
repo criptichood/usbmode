@@ -21,12 +21,20 @@ const (
 
 	// DefaultListenAddr is the default local address for the unified SOCKS5 + HTTP proxy.
 	DefaultListenAddr = "127.0.0.1:1080"
+
+	// DefaultMaxStreams caps concurrent proxied streams per component so a runaway local
+	// app cannot exhaust file descriptors, memory, or phone resources.
+	DefaultMaxStreams = 512
 )
 
 // NewSessionID creates a short unique identifier for abstract Unix socket isolation.
+// 128 bits of entropy keeps the unauthenticated abstract socket unguessable by other
+// processes on the phone.
 func NewSessionID() string {
-	var b [4]byte
-	_, _ = rand.Read(b[:])
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("usbmode: crypto/rand failed: " + err.Error())
+	}
 	return "usbmode_" + hex.EncodeToString(b[:])
 }
 

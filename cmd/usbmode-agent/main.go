@@ -98,12 +98,22 @@ func serveYamuxSession(conn net.Conn, handler *proxy.Handler) {
 	}
 	defer session.Close()
 
+	sem := make(chan struct{}, protocol.DefaultMaxStreams)
 	for {
 		stream, err := session.Accept()
 		if err != nil {
 			return
 		}
-		go handler.ServeConn(stream)
+		select {
+		case sem <- struct{}{}:
+			go func(s net.Conn) {
+				defer func() { <-sem }()
+				handler.ServeConn(s)
+			}(stream)
+		default:
+			// Stream cap reached; reject instead of exhausting phone memory/fds.
+			_ = stream.Close()
+		}
 	}
 }
 

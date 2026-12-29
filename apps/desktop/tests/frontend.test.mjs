@@ -10,6 +10,17 @@ import {
   sanitizeSubfolderName,
   saveDownloadSettings,
 } from '../src/downloadSettings.ts';
+import { describeError } from '../src/errorPresentation.ts';
+import {
+  aggregateUsageByDevice,
+  allUsageSessions,
+  buildUsageBuckets,
+  buildUsageRange,
+  filterUsageSessions,
+  formatUsageDuration,
+  parseDateInput,
+  summarizeUsage,
+} from '../src/usage.ts';
 import { formatBytes, formatRate, formatUptime } from '../src/format.ts';
 import {
   createHistoryEntry,
@@ -34,6 +45,187 @@ function installMockLocalStorage() {
   });
   return store;
 }
+
+describe('friendly error presentation', () => {
+  it('translates the elevated adb push permission error into a friendly explanation', () => {
+    const raw =
+      "adb push agent: adb push /var/folders/vn/vvx2f4fx3qjg1h5wh2gnv2dh0000gn/T/usbmode-agent-3578002275 /data/local/tmp/usbmode-agent: exit status 1 (adb: error: opening '/var/folders/vn/vvx2f4fx3qjg1h5wh2gnv2dh0000gn/T/usbmode-agent-3578002275' locally failed: Permission denied ... 0 files pushed, 0 skipped.)";
+    const p = describeError(raw);
+    assert.equal(p.title, "Couldn't copy the helper to your phone");
+    assert.ok(p.steps.length > 0);
+    assert.equal(p.recovery, 'restart-daemon');
+    assert.equal(p.technical, raw);
+  });
+
+  it('distinguishes daemon token unauthorized from phone USB-debugging unauthorized', () => {
+    assert.equal(describeError('unauthorized').recovery, 'restart-daemon');
+    const phone = describeError(
+      'adb shell getprop ro.product.cpu.abi: exit status 1 (error: device unauthorized. Allow USB debugging)'
+    );
+    assert.equal(phone.title, 'Approve USB debugging on your phone');
+    assert.equal(phone.recovery, 'retry');
+  });
+
+  it('maps common connection, daemon, and file failures', () => {
+    assert.equal(describeError('Administrator authorization was cancelled.').title, 'Administrator approval was cancelled');
+    assert.equal(
+      describeError('Port 127.0.0.1:47192 is occupied by an older elevated USBMode daemon.').recovery,
+      'restart-daemon'
+    );
+    assert.equal(
+      describeError('no Android USB devices detected (enable USB Debugging and reconnect cable)').title,
+      'No Android phone detected'
+    );
+    const perm = describeError('adb push report.pdf: Permission denied');
+    assert.equal(perm.title, 'Permission denied');
+    assert.ok(perm.steps.length > 0);
+  });
+
+  it('keeps raw technical noise out of the default summary', () => {
+    const raw = 'adb: error: something odd happened: exit status 1 at /var/folders/x/y';
+    const p = describeError(raw);
+    assert.equal(p.title, 'Something went wrong');
+    assert.ok(!p.summary.includes('exit status'));
+    assert.equal(p.technical, raw);
+
+    const human = describeError('The phone rejected the request');
+    assert.equal(human.summary, 'The phone rejected the request');
+  });
+
+  it('prefers structured daemon error codes over text heuristics', () => {
+    const byCode = describeError('opaque backend failure', 'NO_DEVICE');
+    assert.equal(byCode.title, 'No Android phone detected');
+    assert.equal(byCode.recovery, 'retry');
+    assert.equal(byCode.technical, 'opaque backend failure');
+
+    const partial = describeError('Downloaded 2 of 3 items. 1 failed: a.pdf: Permission denied', 'BATCH_PARTIAL');
+    assert.equal(partial.title, "Some items couldn't be transferred");
+    assert.ok(partial.summary.includes('2 of 3'));
+
+    const unknownCode = describeError('adb push /tmp/usbmode-agent-1: Permission denied', 'SOMETHING_NEW');
+    assert.equal(unknownCode.title, "Couldn't copy the helper to your phone");
+  });
+});
+
+describe('data usage aggregation', () => {
+  const day = 86_400_000;
+  const phone = {
+    id: 'a',
+    device_serial: 'SER1',
+    device_model: 'Pixel 8',
+    mode: 'tun',
+    started_at: new Date(2026, 0, 15, 10, 0, 0).getTime(),
+    ended_at: new Date(2026, 0, 15, 10, 5, 0).getTime(),
+    duration_sec: 300,
+    rx_bytes: 1000,
+    tx_bytes: 500,
+  };
+  const laptop = {
+    id: 'b',
+    device_serial: 'SER2',
+    device_model: 'Galaxy S24',
+    mode: 'proxy',
+    started_at: new Date(2025, 10, 1, 9, 0, 0).getTime(),
+    ended_at: new Date(2025, 10, 1, 9, 30, 0).getTime(),
+    duration_sec: 1800,
+    rx_bytes: 4000,
+    tx_bytes: 2000,
+  };
+  const active = {
+    id: 'c',
+    device_serial: 'SER1',
+    device_model: 'Pixel 8',
+    mode: 'tun',
+    started_at: new Date(2026, 0, 16, 12, 0, 0).getTime(),
+    ended_at: new Date(2026, 0, 16, 12, 10, 0).getTime(),
+    duration_sec: 600,
+    rx_bytes: 300,
+    tx_bytes: 700,
+    active: true,
+  };
+
+  it('filters by range, includes the active session, and aggregates devices', () => {
+    const sessions = allUsageSessions({ sessions: [phone, laptop], active });
+    assert.equal(sessions.length, 3);
+
+    const now = new Date(2026, 0, 16, 13, 0, 0);
+    const all = buildUsageRange('all', now);
+    assert.equal(filterUsageSessions(sessions, all.startMs, all.endMs).length, 3);
+
+    const week = buildUsageRange('week', now);
+    const weekSessions = filterUsageSessions(sessions, week.startMs, week.endMs);
+    assert.equal(weekSessions.length, 2);
+
+    const today = buildUsageRange('today', now);
+    const todaySessions = filterUsageSessions(sessions, today.startMs, today.endMs);
+    assert.equal(todaySessions.length, 1);
+    assert.equal(todaySessions[0].id, 'c');
+
+    const summary = summarizeUsage(weekSessions);
+    assert.equal(summary.rx, 1300);
+    assert.equal(summary.tx, 1200);
+    assert.equal(summary.total, 2500);
+    assert.equal(summary.sessions, 2);
+    assert.equal(summary.durationSec, 900);
+
+    const byDeviceAll = aggregateUsageByDevice(sessions);
+    assert.equal(byDeviceAll.length, 2);
+    assert.equal(byDeviceAll[0].serial, 'SER2');
+    assert.equal(byDeviceAll[0].total, 6000);
+    assert.equal(byDeviceAll[1].serial, 'SER1');
+    assert.equal(byDeviceAll[1].total, 2500);
+    assert.equal(byDeviceAll[1].sessions, 2);
+  });
+
+  it('builds hourly, daily, and monthly buckets for custom ranges', () => {
+    const now = new Date(2026, 0, 16, 13, 0, 0);
+    const sessions = allUsageSessions({ sessions: [phone, laptop] });
+
+    const todayBuckets = buildUsageBuckets(
+      filterUsageSessions(sessions, new Date(2026, 0, 15, 0, 0, 0).getTime(), now.getTime()),
+      buildUsageRange('today', new Date(2026, 0, 15, 23, 0, 0)),
+      new Date(2026, 0, 15, 23, 0, 0)
+    );
+    assert.equal(todayBuckets.length, 24);
+    assert.equal(todayBuckets[10].rx, 1000);
+    assert.equal(todayBuckets[10].tx, 500);
+
+    const weekBuckets = buildUsageBuckets(
+      filterUsageSessions(sessions, now.getTime() - 6 * day, now.getTime()),
+      buildUsageRange('week', now),
+      now
+    );
+    assert.equal(weekBuckets.length, 7);
+    const weekTotal = weekBuckets.reduce((sum, b) => sum + b.rx + b.tx, 0);
+    assert.equal(weekTotal, 1500);
+
+    const customStart = '2025-10-01';
+    const customEnd = '2026-01-16';
+    const customRange = buildUsageRange('custom', now, customStart, customEnd);
+    assert.ok(customRange.startMs !== null && customRange.endMs !== null);
+    const customBuckets = buildUsageBuckets(
+      filterUsageSessions(sessions, customRange.startMs, customRange.endMs),
+      customRange,
+      now
+    );
+    // > 60 days should roll up to calendar months.
+    assert.ok(customBuckets.length <= 5);
+    const monthTotals = customBuckets.reduce((sum, b) => sum + b.rx + b.tx, 0);
+    assert.equal(monthTotals, 7500);
+  });
+
+  it('parses custom date inputs and formats durations', () => {
+    const start = parseDateInput('2026-01-15');
+    const end = parseDateInput('2026-01-15', true);
+    assert.ok(start !== null && end !== null);
+    assert.equal(new Date(start).getHours(), 0);
+    assert.equal(new Date(end).getHours(), 23);
+    assert.equal(parseDateInput('not-a-date'), null);
+    assert.equal(formatUsageDuration(0), '0s');
+    assert.equal(formatUsageDuration(65), '1m 5s');
+    assert.equal(formatUsageDuration(3720), '1h 2m');
+  });
+});
 
 describe('format helpers', () => {
   it('formats bytes, rates, and uptime cleanly', () => {

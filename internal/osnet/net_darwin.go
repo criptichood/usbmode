@@ -97,21 +97,24 @@ func ConfigureTUN(cfg Config) (*RouteHandle, error) {
 			}
 		}
 
-		// Query Global IPv4 once: only write Global state if Wi-Fi is OFF (key missing) or
-		// if our own service was already published but Global DNS drifted.
+		// If our service owns the Global state (for example after a previous hard crash left
+		// stale utun references behind), rewrite it on startup or when DNS drifted.
 		globalIPv4 := scutilShow(scutilGlobalIPv4)
 		hasGlobal := strings.Contains(globalIPv4, "<dictionary>") && !strings.Contains(globalIPv4, "No such key")
 		if !hasGlobal {
 			if err := setMacOSGlobalState(iface, cfg.PeerIP, cfg.DNSServers); err == nil {
 				setGlobal = true
 			}
-		} else if strings.Contains(globalIPv4, scutilServiceID) && !scutilHasKey(scutilGlobalDNS) {
+		} else if strings.Contains(globalIPv4, scutilServiceID) && (forceService || !scutilHasKey(scutilGlobalDNS)) {
 			if err := setMacOSGlobalState(iface, cfg.PeerIP, cfg.DNSServers); err == nil {
 				setGlobal = true
 			}
 		}
 	}
 
+	// Clear any stale service keys left behind by an earlier hard-killed daemon before
+	// publishing fresh state so macOS never reads a dangling utun reference.
+	_ = clearMacOSServiceState()
 	applyReachability(true)
 
 	// Lightweight watcher: polls every 5s and writes ONLY if Wi-Fi toggled / keys drifted.
