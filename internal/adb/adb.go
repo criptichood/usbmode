@@ -494,6 +494,84 @@ func (c *Client) RemoveStaleForwards(ctx context.Context) int {
 	return removed
 }
 
+// RemoveStaleForwardsWithPrefix removes orphaned ADB port forwards whose remote spec
+// starts with prefix (e.g. "localabstract:usbmode_" or "localabstract:scrcpy_").
+func (c *Client) RemoveStaleForwardsWithPrefix(ctx context.Context, prefix string) int {
+	cmd, err := c.command(ctx, "forward", "--list")
+	if err != nil {
+		return 0
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 3 || !strings.HasPrefix(fields[2], prefix) {
+			continue
+		}
+		if _, err := c.runDevice(ctx, fields[0], "forward", "--remove", fields[1]); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+// PushRemoteBinary uploads binaryData to remotePath (under /data/local/tmp/) if missing
+// or if its SHA-256 differs, using WriteTempFileForRealUser for safe staging.
+func (c *Client) PushRemoteBinary(ctx context.Context, serial, remotePath string, binaryData []byte) error {
+	if !strings.HasPrefix(remotePath, "/data/local/tmp/") {
+		return fmt.Errorf("refusing remote binary path outside /data/local/tmp: %q", remotePath)
+	}
+	sum := sha256.Sum256(binaryData)
+	expectedHex := hex.EncodeToString(sum[:])
+
+	out, err := c.runDevice(ctx, serial, "shell", fmt.Sprintf("sha256sum %s 2>/dev/null || true", shellSingleQuote(remotePath)))
+	if err == nil && strings.HasPrefix(strings.TrimSpace(out), expectedHex) {
+		return nil
+	}
+
+	tmpPath, err := WriteTempFileForRealUser("usbmode-bin-*", binaryData)
+	if err != nil {
+		return fmt.Errorf("stage remote binary: %w", err)
+	}
+	defer os.Remove(tmpPath)
+
+	if _, err := c.runDevice(ctx, serial, "push", tmpPath, remotePath); err != nil {
+		return fmt.Errorf("adb push %s: %w", remotePath, err)
+	}
+	_, _ = c.runDevice(ctx, serial, "shell", fmt.Sprintf("chmod 644 %s", shellSingleQuote(remotePath)))
+	return nil
+}
+
+// ExecOut runs `adb -s <serial> exec-out <args...>` and returns raw stdout bytes.
+func (c *Client) ExecOut(ctx context.Context, serial string, args ...string) ([]byte, error) {
+	fullArgs := append([]string{"-s", serial, "exec-out"}, args...)
+	cmd, err := c.command(ctx, fullArgs...)
+	if err != nil {
+		return nil, err
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("adb exec-out %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+// ShellOutput runs a single `adb -s <serial> shell <cmdStr>` command and returns combined output.
+func (c *Client) ShellOutput(ctx context.Context, serial, cmdStr string) (string, error) {
+	return c.runDevice(ctx, serial, "shell", cmdStr)
+}
+
+// NewDeviceCommand creates an *exec.Cmd targeting `adb -s <serial> <args...>` with OS security attributes applied.
+func (c *Client) NewDeviceCommand(ctx context.Context, serial string, args ...string) (*exec.Cmd, error) {
+	fullArgs := append([]string{"-s", serial}, args...)
+	return c.command(ctx, fullArgs...)
+}
+
 func (c *Client) runDevice(ctx context.Context, serial string, args ...string) (string, error) {
 	fullArgs := append([]string{"-s", serial}, args...)
 	cmd, err := c.command(ctx, fullArgs...)

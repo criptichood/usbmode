@@ -27,6 +27,11 @@ import {
   loadTransferHistory,
   saveTransferHistory,
 } from '../src/transferHistory.ts';
+import {
+  extractH264CodecString,
+  mapCanvasPointerToDevice,
+  parseMirrorWSFrame,
+} from '../src/mirrorCodec.ts';
 
 function installMockLocalStorage() {
   const store = new Map();
@@ -318,5 +323,43 @@ describe('transferHistory persistence & validation', () => {
     const filtered = loadTransferHistory();
     assert.equal(filtered.length, 1);
     assert.equal(filtered[0].id, entry.id);
+  });
+});
+
+describe('mirrorApi binary framing & coordinate mapping', () => {
+  it('parses session, config, and keyframe binary WS frames', () => {
+    const sess = new ArrayBuffer(9);
+    const sv = new DataView(sess);
+    sv.setUint8(0, 1);
+    sv.setUint32(1, 1080, false);
+    sv.setUint32(5, 2400, false);
+    const p1 = parseMirrorWSFrame(sess);
+    assert.deepEqual(p1, { kind: 1, width: 1080, height: 2400 });
+
+    const kf = new ArrayBuffer(12);
+    const kv = new DataView(kf);
+    kv.setUint8(0, 3);
+    kv.setUint32(1, 0, false);
+    kv.setUint32(5, 42000, false);
+    kv.setUint8(9, 0xaa);
+    kv.setUint8(10, 0xbb);
+    kv.setUint8(11, 0xcc);
+    const p3 = parseMirrorWSFrame(kf);
+    assert.equal(p3?.kind, 3);
+    assert.equal(p3?.ptsUs, 42000);
+    assert.deepEqual(Array.from(p3?.data ?? []), [0xaa, 0xbb, 0xcc]);
+  });
+
+  it('extracts avc1 codec string from Annex-B SPS NAL unit', () => {
+    const sps = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xac]);
+    assert.equal(extractH264CodecString(sps), 'avc1.640028');
+    assert.equal(extractH264CodecString(new Uint8Array([1, 2, 3])), 'avc1.42E029');
+  });
+
+  it('maps canvas pointer coordinates to clamped device pixels', () => {
+    const rect = { left: 100, top: 50, width: 360, height: 800 };
+    assert.deepEqual(mapCanvasPointerToDevice(280, 450, rect, 1080, 2400), { x: 540, y: 1200 });
+    assert.deepEqual(mapCanvasPointerToDevice(0, 0, rect, 1080, 2400), { x: 0, y: 0 });
+    assert.deepEqual(mapCanvasPointerToDevice(999, 9999, rect, 1080, 2400), { x: 1079, y: 2399 });
   });
 });

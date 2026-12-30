@@ -2,9 +2,9 @@ GO ?= $(shell which go 2>/dev/null || echo "$(HOME)/.local/opt/go/bin/go")
 BIN_DIR := bin
 AGENT_EMBED_DIR := internal/agentbin/bin
 
-.PHONY: all agent cli daemon desktop-ui desktop-build install-macos clean test
+.PHONY: all agent cli daemon mirror-helper desktop-ui desktop-build install-macos clean test
 
-all: agent cli daemon
+all: agent cli daemon mirror-helper
 
 agent:
 	@mkdir -p $(AGENT_EMBED_DIR)
@@ -21,6 +21,11 @@ daemon: agent
 	@mkdir -p $(BIN_DIR)
 	$(GO) build -trimpath -o $(BIN_DIR)/usbmode-daemon ./cmd/usbmode-daemon
 	@ls -lh $(BIN_DIR)/usbmode-daemon
+
+mirror-helper:
+	@mkdir -p $(BIN_DIR)
+	$(GO) build -trimpath -o $(BIN_DIR)/usbmode-mirror-helper ./cmd/usbmode-mirror-helper
+	@ls -lh $(BIN_DIR)/usbmode-mirror-helper
 
 desktop-ui:
 	cd apps/desktop && npm run build

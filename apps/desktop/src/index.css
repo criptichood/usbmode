@@ -1,5 +1,11 @@
 @import "tailwindcss";
 
+html.mirror-transparent,
+html.mirror-transparent body,
+html.mirror-transparent #root {
+  background: transparent !important;
+}
+
 :root {
   color-scheme: light dark;
 

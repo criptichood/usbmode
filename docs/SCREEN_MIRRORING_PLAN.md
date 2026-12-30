@@ -83,18 +83,22 @@ Why not a custom MediaProjection app? It requires installing a companion APK, an
 - **Frame pacing & rotation:** Keep the video pipeline off the React render path (never store frames in React state). Drop stale queued frames on backpressure (prefer latest frame/keyframe over growing latency), and handle live portrait ↔ landscape dimension changes by resizing the canvas and recomputing the pointer coordinate transform without tearing down the session.
 - Default quality 720p/30fps; adjustable bitrate/fps/resolution. Pause mirroring when the tab is hidden; lower quality during active tethering on USB 2.0.
 
-### 3.3 Input mapping, OEM quirks & screenshots
+### 3.3 Input mapping, device screen/lock behavior, keyboard modes & screenshots
 
-- Map pointer events on the aspect-fit video canvas to device coordinates; send touch down/move/up/swipe/long-press/scroll.
-- Keyboard: text input (IME-aware), key events, shortcuts for Back/Home/Recents/volume/power/rotate.
-- Support Android navigation and system interactions so any app (browsers, Telegram, TikTok, Files) is operable end-to-end.
-- Stay-awake option while mirroring (e.g. keep screen on over USB) so the phone doesn't lock mid-task; restore on disconnect.
+- **Pointer, touch & scroll sensitivity:** Map pointer events (mouse, trackpad, or host touchscreen) on the aspect-fit video canvas to device coordinates; send touch down/move/up/swipe/long-press/scroll. Expose a **Mirror Settings** section with **Scroll sensitivity** (`0.5x–3.0x`), **Invert scroll**, and **Show touches** (`show_touches=true` for UI/UX testing & demos).
+- **Lock screen & unlocking from the mirror:** Waking the phone (`Power` or `Back` via `TYPE_BACK_OR_SCREEN_ON`) streams the Android lock screen so you can swipe up and enter PIN/pattern/password directly from the mirrored canvas. Biometric prompts or `FLAG_SECURE` fields remain protected by Android (appear black on Android 12+).
+- **Stay awake & Physical Screen-Off mode:**
+  - **Stay awake** (`stay_awake=true`) prevents Android from auto-locking while connected over USB.
+  - **Turn physical screen off** (`TYPE_SET_DISPLAY_POWER(false)` in `scrcpy v5.2`) turns off the phone's physical OLED/LCD panel to save battery and keep the desk dark while the mirrored desktop screen stays 100% live and interactive; automatically restores the physical screen on disconnect.
+- **Software Keyboard (IME) vs External Keyboard toggle (UI/UX Testing):**
+  - **Show on-screen keyboard (default / UI testing mode):** Uses `TYPE_INJECT_TEXT` + `TYPE_INJECT_KEYCODE` so tapping an input pops up Android's real software keyboard (IME), letting you verify real mobile viewport resizing, sticky headers/footers, and keyboard overlap.
+  - **External keyboard mode (hide on-screen keyboard):** Optional toggle using `scrcpy v5.2` UHID virtual keyboard (`TYPE_UHID_CREATE`/`INPUT`/`DESTROY`) or `show_ime_with_hard_keyboard` so Android treats your PC keyboard as a physical external keyboard and keeps the on-screen IME hidden for maximum screen height.
 - **Explicit OEM / Android UX states:**
   - **Xiaomi / MIUI / HyperOS:** detect `INJECT_EVENTS` / `SecurityException` failures and guide the user to enable **Developer Options → USB debugging (Security settings)** (otherwise mirroring works view-only).
   - **`FLAG_SECURE` screens** (banking apps, password managers, incognito tabs): Android 12+ blacks out protected surfaces—show a clear non-alarming hint rather than a broken-stream error.
   - Unauthorized device / offline / locked screen states with one-click retry.
 - **One-click Screenshot (MVP):**
-  - Copy current rendered frame (or full-resolution `adb exec-out screencap -p`) directly to the desktop clipboard, or save as PNG via Tauri's native `rfd` Save dialog.
+  - Copy current rendered frame (or full-resolution `adb exec-out screencap -p`) directly to the desktop clipboard, or save as PNG.
 
 ### 3.4 Getting PC files onto the phone (core workflow)
 
@@ -130,33 +134,35 @@ Useful for real-device mobile web/UI testing against a local dev server:
 ## 4. Roadmap
 
 ### Phase 0 — Prerequisites & spike
-- [ ] Complete and verify the current-version remediation in `docs/AUDIT_PLAN.md` (`Batch P0` + `Batch P1` + critical `P2` items) and test existing USB tether / File Transfer / Data Usage end-to-end.
-- [ ] Commit to unprivileged sidecar architecture (`SEC-03` direction) and fixed loopback port + single-use WebSocket ticket auth.
-- [ ] **Spike:** push SHA-256-verified `scrcpy-server` with existing ADB code, launch on a real phone, decode video in Tauri on macOS first, then Windows/Linux; measure latency/CPU; verify touch/keyboard control and rotation.
-- [ ] Verify `scrcpy-server` works on target Android versions/OEMs (including Xiaomi `USB debugging (Security settings)` detection) and confirm Apache-2.0 attribution.
-- [ ] Verify file picker workflow: push video to shared storage + Android 10+ `content call ... scan_file` MediaStore scan → TikTok upload screen shows it immediately.
+- [x] Complete and verify the current-version remediation in `docs/AUDIT_PLAN.md` (`Batch P0` + `Batch P1` + critical `P2` items) and test existing USB tether / File Transfer / Data Usage end-to-end.
+- [x] Commit to unprivileged sidecar architecture (`SEC-03` direction) and fixed loopback port (`127.0.0.1:47193`) + single-use WebSocket ticket auth.
+- [x] Pin and SHA-256-verify `scrcpy-server-v5.2` + Apache-2.0 `LICENSE.scrcpy` in `internal/mirrorbin`.
+- [~] Live-device verification of video decode, touch/keyboard control, Xiaomi `USB debugging (Security settings)`, and TikTok upload picker after MediaStore scan (ready for user testing on real Android device).
 
 ### Phase 1 — MVP: live mirror + full control + instant screenshot + media push
-- [ ] Unprivileged `cmd/usbmode-mirror-helper` sidecar with `--parent-pid` watchdog, `O_NOFOLLOW|O_CLOEXEC` logs, single-use WS ticket auth, strict `Origin`/`Host` checks, and `localabstract:scrcpy_*` cleanup.
-- [ ] Mirror session lifecycle (`start/stop`, monotonic `sessionSeq`, serial, quality settings, status/error codes, auto-stop on device disconnect).
-- [ ] Live video canvas with aspect fit, portrait ↔ landscape rotation, and frame-drop backpressure handling.
-- [ ] Input: tap/click, swipe/drag, long-press, scroll, text/keyboard, Back/Home/Recents, volume/power.
-- [ ] One-click **Screenshot** button (Copy PNG to desktop clipboard or Save PNG via native dialog) in addition to normal OS screenshot of the mirror window.
-- [ ] Phone / Mirror tab in workspace; reuse device picker; clear UX states for unauthorized/offline, Xiaomi `INJECT_EVENTS`, and `FLAG_SECURE`; stay-awake toggle.
-- [ ] "Send to phone" file push panel/drag-drop to shared storage + MediaStore scan; reuse upload/push engine and history.
-- [ ] Tests: protocol framing helpers, WebSocket ticket/Origin auth, session state machine, coordinate mapping (portrait/landscape), file-push + media-scan command builders.
+- [x] Unprivileged `cmd/usbmode-mirror-helper` sidecar with `--parent-pid` watchdog, `O_NOFOLLOW|O_CLOEXEC` logs, single-use WS ticket auth, strict `Origin`/`Host` checks, and `localabstract:scrcpy_*` cleanup.
+- [x] Mirror session lifecycle (`start/stop`, monotonic `sessionSeq`, serial, quality settings, status/error codes, auto-stop on device disconnect).
+- [x] Live video canvas with aspect fit, portrait ↔ landscape rotation, and frame-drop backpressure handling.
+- [x] Input: tap/click, swipe/drag, long-press, scroll, text/keyboard, Back/Home/Recents, volume/power.
+- [x] One-click **Screenshot** button (Copy PNG to desktop clipboard or Save full-res PNG) in addition to normal OS screenshot of the mirror window.
+- [x] Phone / Mirror tab in workspace; reuse device picker; clear UX states for unauthorized/offline, Xiaomi `INJECT_EVENTS`, and `FLAG_SECURE`; stay-awake toggle.
+- [x] "Send to phone" file push panel/drag-drop to shared storage + MediaStore scan (`TYPE_SCAN_FILE` + Android 10+ `content call ... scan_file` fallback); reuse upload/push engine.
+- [x] Tests: protocol framing helpers (`internal/mirrorproto`), WebSocket ticket/Origin/URL auth (`internal/mirror`), binary WS frame parsing & coordinate mapping (`apps/desktop/tests/frontend.test.mjs`).
 
 ### Phase 2 — Workflow accelerators (real-device dev & power features)
-- [ ] Reverse local dev-server port forwarding (`adb reverse`, explicit port list/remove/cleanup) + validated "Open URL on phone" (`http://`/`https://` only).
+- [x] Mirror Settings drawer (persisted): **Physical Screen-Off toggle** (`TYPE_SET_DISPLAY_POWER`), **Scroll sensitivity / Invert scroll**, **Show touches** (`show_touches`), **Software Keyboard (IME) vs External Keyboard** toggle (`show_ime_with_hard_keyboard`), and **Send Media destination** selector.
+- [x] Reverse local dev-server port forwarding (`adb reverse`, explicit port list/remove/cleanup on exit) + validated "Open URL on phone" (`http://`/`https://` only).
+- [x] Expanded Theater View toggle for the mirrored phone screen + quality presets (`480p`/`720p`/`1080p`) + pause decoding when hidden (`visibilitychange`).
 - [ ] Multi-touch/pinch, keyboard shortcut help, quick app launcher optional.
-- [ ] Fullscreen/detached mirror window, always-on-top, device-frame presets.
-- [ ] Quality presets (480p/720p/1080p, bitrate/fps), pause when hidden.
 
 ### Phase 3 — Advanced
-- [ ] Audio forwarding (Android 11+), optional screen recording to MP4.
+- [ ] Audio forwarding **Phone → PC** (Android 11+, `scrcpy v5.2` `audio=true`, `audio_source=output` for app audio or `audio_source=mic` for phone mic).
+  - *Note on **PC Mic → Phone** (using PC microphone inside a mirrored Android app):* **Out of scope / platform limitation on non-rooted Android.** Android's `AudioFlinger` does not expose a virtual microphone injection API to `adb shell` (UID 2000) or unprivileged processes; feeding a PC mic into Android requires either Bluetooth HFP (PC acting as a Bluetooth headset), a physical USB-C audio adapter, or a rooted custom Audio HAL.
+- [ ] Optional screen recording to MP4.
 - [ ] Opt-in clipboard sync.
 - [ ] Multi-device handling / mirror-while-tethering bandwidth indicator.
 - [ ] Extraction-ready standalone path if desired (`cmd/usbmode-mirror` reusing `internal/mirror*`).
+- [ ] **Separate upcoming feature:** Phone Camera as PC Webcam — see `docs/PHONE_WEBCAM_PLAN.md`.
 
 ---
 

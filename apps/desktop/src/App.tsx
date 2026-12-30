@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   BarChart3,
+  Check,
   FolderOpen,
   Globe,
   Loader2,
@@ -11,6 +12,7 @@ import {
   Power,
   RotateCcw,
   Shield,
+  Smartphone,
   Wifi,
 } from 'lucide-react';
 import {
@@ -33,6 +35,7 @@ import { DeviceCard } from './components/DeviceCard';
 import { ErrorAlert } from './components/ErrorAlert';
 import { FileTransferPanel } from './components/FileTransferPanel';
 import { LogDrawer, type LogTab } from './components/LogDrawer';
+import { MirrorPanel } from './components/MirrorPanel';
 import { PanelErrorBoundary } from './components/PanelErrorBoundary';
 import { SpeedChart } from './components/SpeedChart';
 import { formatBytes, formatRate, formatUptime } from './format';
@@ -47,12 +50,13 @@ export default function App() {
   const [selectedSerial, setSelectedSerial] = useState('');
   const [busy, setBusy] = useState(false);
   const [resettingDaemon, setResettingDaemon] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [actionError, setActionError] = useState<{ message: string; code?: string } | null>(null);
   const [dismissedStatusError, setDismissedStatusError] = useState<string | null>(null);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logTab, setLogTab] = useState<LogTab>('connection');
-  const [activeView, setActiveView] = useState<'tether' | 'files' | 'usage'>('tether');
+  const [activeView, setActiveView] = useState<'tether' | 'files' | 'mirror' | 'usage'>('tether');
 
   const stopEventsRef = useRef<(() => void) | null>(null);
   const nextClientErrId = useRef(1_000_000);
@@ -200,20 +204,26 @@ export default function App() {
 
   const handleResetDaemon = async () => {
     setResettingDaemon(true);
-    setActionError(null);
-    setDismissedStatusError(null);
+    setStatusNotice(null);
     try {
       await resetDaemon();
       subscribeToDaemon();
       const snap = await fetchStatus();
       setStatus(snap);
       setDaemonOffline(false);
+      setActionError(null);
+      setDismissedStatusError(null);
+      setStatusNotice('Background services restarted and connected.');
+      setTimeout(() => setStatusNotice(null), 4000);
       await loadLogs();
     } catch (err) {
-      recordClientError(
-        typeof err === 'string' ? err : err instanceof Error ? err.message : 'Failed to restart daemon',
-        getErrorCode(err)
-      );
+      const msg =
+        typeof err === 'string'
+          ? err
+          : err instanceof Error
+            ? err.message
+            : 'Failed to restart background services';
+      recordClientError(`Restart Background Service failed: ${msg}`, getErrorCode(err));
     } finally {
       setResettingDaemon(false);
     }
@@ -373,7 +383,7 @@ export default function App() {
 
       {/* Primary View Switcher: Tether | Files | Data Usage */}
       <nav
-        className="subtle-surface grid grid-cols-3 gap-1 rounded-xl p-1"
+        className="subtle-surface grid grid-cols-4 gap-1 rounded-xl p-1"
         aria-label="Primary workspace"
       >
         <button
@@ -387,7 +397,7 @@ export default function App() {
           }`}
         >
           <Network className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          USB Tether
+          Tether
         </button>
         <button
           type="button"
@@ -400,7 +410,20 @@ export default function App() {
           }`}
         >
           <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          File Transfer
+          Files
+        </button>
+        <button
+          type="button"
+          aria-pressed={activeView === 'mirror'}
+          onClick={() => setActiveView('mirror')}
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs font-semibold transition-all ${
+            activeView === 'mirror'
+              ? 'card-surface text-emerald-500 shadow-xs'
+              : 'text-muted hover:text-current'
+          }`}
+        >
+          <Smartphone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          Mirror
         </button>
         <button
           type="button"
@@ -413,12 +436,23 @@ export default function App() {
           }`}
         >
           <BarChart3 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          Data Usage
+          Usage
         </button>
       </nav>
 
       {/* Main Content */}
       <main className="flex flex-1 flex-col gap-3.5">
+        {statusNotice && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs font-medium text-emerald-400"
+          >
+            <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{statusNotice}</span>
+          </div>
+        )}
+
         {/* Friendly copyable Error Alert (visible in both Tether & File Transfer views) */}
         {activeErrorText && (
           <ErrorAlert
@@ -439,6 +473,10 @@ export default function App() {
         {activeView === 'usage' ? (
           <PanelErrorBoundary name="Data Usage">
             <DataUsagePanel onError={recordClientError} />
+          </PanelErrorBoundary>
+        ) : activeView === 'mirror' ? (
+          <PanelErrorBoundary name="Screen Mirror">
+            <MirrorPanel device={readyDevice} onError={recordClientError} />
           </PanelErrorBoundary>
         ) : activeView === 'files' ? (
           <PanelErrorBoundary name="File Transfer">

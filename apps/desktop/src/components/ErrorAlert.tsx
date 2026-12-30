@@ -58,8 +58,15 @@ export function ErrorAlert({
     (daemonOffline || presentation.recovery === 'restart-daemon');
 
   const handleCopy = async () => {
+    const lines = [
+      `USBMode Error Report`,
+      `Title: ${presentation.title}`,
+      `Summary: ${presentation.summary}`,
+      ...(code ? [`Code: ${code}`] : []),
+      `Details: ${presentation.technical}`,
+    ];
     try {
-      await navigator.clipboard.writeText(presentation.technical);
+      await navigator.clipboard.writeText(lines.join('\n'));
       setCopied(true);
     } catch {
       // Clipboard may be unavailable; ignore.

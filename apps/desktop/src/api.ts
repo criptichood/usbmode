@@ -75,7 +75,7 @@ async function getDaemonToken(): Promise<string> {
   return tokenPromise;
 }
 
-async function daemonHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
+export async function daemonHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'X-USBMode-Client': 'desktop',
     ...extra,
@@ -119,6 +119,41 @@ async function parseJsonOrError(res: Response, fallbackMsg: string): Promise<Rec
 export async function ensureDaemonRunning(): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<string>('ensure_daemon');
+}
+
+export async function ensureMirrorHelperRunning(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<string>('ensure_mirror_helper');
+}
+
+export async function openMirrorWindow(title?: string, serial?: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>('open_mirror_window', { title: title || null, serial: serial || null });
+}
+
+export async function resizeMirrorWindow(width: number, height: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>('resize_mirror_window', { width, height });
+}
+
+export async function setMirrorWindowAlwaysOnTop(onTop: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>('set_mirror_window_always_on_top', { onTop });
+}
+
+export async function closeMirrorWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>('close_mirror_window');
+}
+
+export async function copyPngToNativeClipboard(pngBase64: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>('copy_png_to_clipboard', { pngBase64 });
+}
+
+export async function savePngToNativePath(path: string, pngBase64: string): Promise<string> {
+  if (!isTauriRuntime()) return path;
+  return tauriInvoke<string>('save_png_bytes', { path, pngBase64 });
 }
 
 export async function resetDaemon(): Promise<void> {

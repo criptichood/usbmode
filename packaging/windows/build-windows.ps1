@@ -25,6 +25,7 @@ $env:GOOS = "windows"
 $env:GOARCH = "amd64"
 go build -trimpath -o "bin\usbmode.exe" .\cmd\usbmode-cli
 go build -trimpath -o "bin\usbmode-daemon.exe" .\cmd\usbmode-daemon
+go build -trimpath -o "bin\usbmode-mirror-helper.exe" .\cmd\usbmode-mirror-helper
 
 if (-not (Test-Path "bin\wintun.dll")) {
     Write-Host "==> Downloading official signed WireGuard Wintun 0.14.1 DLL..."

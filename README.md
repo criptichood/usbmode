@@ -4,7 +4,7 @@
 
 # USBMode
 
-**Share your Android phone's internet and VPN over USB, and transfer files between Android and macOS, Linux, or Windows with no phone app required.**
+**Share your Android phone's internet and VPN over USB, mirror and control your phone screen, and transfer files between Android and macOS, Linux, or Windows with no phone app required.**
 
 [![Latest Release](https://img.shields.io/github/v/release/criptichood/usbmode?style=flat-square&color=10b981)](https://github.com/criptichood/usbmode/releases/latest)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/criptichood/usbmode/build.yml?style=flat-square&label=build)](https://github.com/criptichood/usbmode/actions)
@@ -20,7 +20,8 @@
 **USBMode** is a free, open-source desktop app for people who want to connect an Android phone to a **Mac, Linux, or Windows** computer over USB to:
 
 1. **Share mobile internet and phone VPN over USB** (a modern, cross-platform alternative to PdaNet+ for macOS, Linux, and Windows).
-2. **Copy files and folders over USB** between Android and your computer (especially helpful on macOS, where native Android USB file transfer is missing).
+2. **Mirror and control your Android screen over USB** in a dedicated curved pop-out phone window with touch, mouse-wheel scroll, keyboard input, screenshots, and mobile web dev tools.
+3. **Copy files and folders over USB** between Android and your computer (especially helpful on macOS, where native Android USB file transfer is missing).
 
 You do **not** need to install PdaNet+ or any third-party app on your Android phone.
 
@@ -55,6 +56,13 @@ After trusting your computer once, USBMode connects automatically even while you
 * **System-wide Virtual Network Card:** Works even with Wi-Fi completely turned off, routing browsers, terminals, Git, VS Code, and desktop apps automatically with IPv6 leak protection.
 * **Proxy Only fallback:** Optional local SOCKS5 and HTTP proxy (`127.0.0.1:1080`) with zero administrator prompts.
 * **Live speed monitor & auto-reconnect:** Real-time download/upload graph, menu bar speed readout, and automatic recovery if the USB cable is replugged.
+
+### Android Screen Mirror & Remote Control
+* **Dedicated Curved Pop-Out Window:** Mirrors your real Android screen over USB using hardware-accelerated H.264 decoding (WebCodecs) in an aspect-locked curved phone bezel with a detached, collapsible floating control rail — so you can freely switch to Tether, Files, or Usage in the main window.
+* **Direct Mouse, Scroll & Keyboard Control:** Click, drag-scroll, swipe, wheel-scroll, and type directly into your phone, plus Back, Home, Recents, Rotate, Volume, Power/Wake, Pin-on-Top, and Physical Screen Off (keeps the mirror live while darkening your phone's display).
+* **Instant Screenshots & Media Send:** Copy screenshots directly to your OS clipboard or save full-resolution PNGs via a native Save dialog, and drag-and-drop photos/videos straight onto the phone window at original quality with automatic Android MediaStore/Gallery indexing.
+* **Mobile Web Dev Tools (`adb reverse` + Open URL):** Forward any local dev server port (`3000`, `5173`, `8080`, or custom ports) over USB so your phone's real mobile browser can open `http://127.0.0.1:<port>` without interfering with your phone's Wi-Fi or mobile internet, and toggle Android's on-screen software keyboard for UI/UX testing.
+* **Isolated Security:** Runs in a dedicated unprivileged `usbmode-mirror-helper` sidecar with a SHA-256-verified embedded `scrcpy-server` binary and single-use WebSocket tickets. *(Note: On Xiaomi/MIUI/HyperOS devices, enable **Developer Options → USB debugging (Security settings)** and **Disable permission monitoring**, then reconnect USB to allow simulated touch/key input.)*
 
 ### Android USB File Transfer
 * **Phone Memory and SD Card view:** Separates internal Phone Memory from external SD cards with free-space bars and clickable folder breadcrumbs.

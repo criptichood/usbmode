@@ -14,6 +14,7 @@ use tauri::{
 };
 
 const DAEMON_ADDR: &str = "127.0.0.1:47192";
+const MIRROR_ADDR: &str = "127.0.0.1:47193";
 const TRAY_ID: &str = "usbmode-tray";
 
 // Serializes daemon lifecycle commands so the startup thread, React StrictMode
@@ -31,6 +32,7 @@ struct DaemonSession {
     token: String,
     token_path: PathBuf,
     log_path: PathBuf,
+    mirror_log_path: PathBuf,
     usage_path: PathBuf,
 }
 
@@ -265,6 +267,7 @@ fn init_daemon_session(app: &AppHandle) -> Result<DaemonSession, String> {
 
     let token_path = runtime_dir.join("daemon.token");
     let log_path = runtime_dir.join("daemon.log");
+    let mirror_log_path = runtime_dir.join("mirror-helper.log");
     let data_dir = app
         .path()
         .app_data_dir()
@@ -292,6 +295,7 @@ fn init_daemon_session(app: &AppHandle) -> Result<DaemonSession, String> {
         token,
         token_path,
         log_path,
+        mirror_log_path,
         usage_path,
     })
 }
@@ -414,8 +418,341 @@ fn request_daemon_disconnect(token: &str) {
 
 fn request_daemon_shutdown(token: &str) {
     post_daemon_endpoint("/api/disconnect", token);
+    post_loopback_endpoint(MIRROR_ADDR, "/api/mirror/shutdown", token);
     std::thread::sleep(Duration::from_millis(120));
     post_daemon_endpoint("/api/shutdown", token);
+}
+
+fn post_loopback_endpoint(addr: &str, path: &str, token: &str) {
+    if let Ok(mut stream) =
+        TcpStream::connect_timeout(&addr.parse().unwrap(), Duration::from_millis(350))
+    {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            path, addr, token
+        );
+        if stream.write_all(req.as_bytes()).is_ok() {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 256];
+            let _ = stream.read(&mut drain);
+        }
+    }
+}
+
+fn mirror_helper_is_authenticated(token: &str) -> bool {
+    let Ok(mut stream) =
+        TcpStream::connect_timeout(&MIRROR_ADDR.parse().unwrap(), Duration::from_millis(250))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+    let req = format!(
+        "GET /api/mirror/health HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        MIRROR_ADDR, token
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 128];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
+
+fn find_mirror_helper_binary(app: &AppHandle) -> Result<PathBuf, String> {
+    let binary_name = if cfg!(target_os = "windows") {
+        "usbmode-mirror-helper.exe"
+    } else {
+        "usbmode-mirror-helper"
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(binary_name));
+            candidates.push(dir.join("../Resources").join(binary_name));
+        }
+    }
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join(binary_name));
+        candidates.push(res_dir.join("bin").join(binary_name));
+    }
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("bin").join(binary_name));
+            candidates.push(cwd.join("../../bin").join(binary_name));
+            candidates.push(cwd.join("../../../bin").join(binary_name));
+        }
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        candidates.push(manifest_dir.join("../../../bin").join(binary_name));
+    }
+    for path in candidates {
+        if path.is_file() {
+            return path.canonicalize().map_err(|e| e.to_string());
+        }
+    }
+    Err(format!(
+        "Could not locate bundled `{}`. Rebuild with `make all`.",
+        binary_name
+    ))
+}
+
+fn start_mirror_helper_locked(app: &AppHandle, session: &DaemonSession) -> Result<String, String> {
+    if mirror_helper_is_authenticated(&session.token) {
+        return Ok("already_running".into());
+    }
+    let bin = find_mirror_helper_binary(app)?;
+    let _ = fs::remove_file(&session.mirror_log_path);
+    let mut cmd = Command::new(&bin);
+    cmd.args(["--addr", MIRROR_ADDR])
+        .arg("--token-file")
+        .arg(&session.token_path)
+        .arg("--log-file")
+        .arg(&session.mirror_log_path)
+        .arg("--parent-pid")
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Failed to start usbmode-mirror-helper: {}", e))?;
+
+    for _ in 0..30 {
+        if mirror_helper_is_authenticated(&session.token) {
+            return Ok("started".into());
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let log_tail = fs::read_to_string(&session.mirror_log_path)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if log_tail.is_empty() {
+        Err("Timed out waiting for usbmode-mirror-helper on 127.0.0.1:47193".into())
+    } else {
+        Err(format!(
+            "usbmode-mirror-helper failed to start: {}",
+            log_tail
+        ))
+    }
+}
+
+#[tauri::command]
+async fn ensure_mirror_helper(
+    app: AppHandle,
+    session: State<'_, DaemonSession>,
+) -> Result<String, String> {
+    let session = session.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_daemon_lock(|| start_mirror_helper_locked(&app, &session))
+    })
+    .await
+    .map_err(|e| format!("Mirror helper task failed: {}", e))?
+}
+
+#[tauri::command]
+fn open_mirror_window(
+    app: AppHandle,
+    _title: Option<String>,
+    serial: Option<String>,
+) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("mirror") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let query = match serial.filter(|s| !s.trim().is_empty()) {
+        Some(s) => format!("index.html?window=mirror&serial={}", s.trim()),
+        None => "index.html?window=mirror".to_string(),
+    };
+    tauri::WebviewWindowBuilder::new(&app, "mirror", tauri::WebviewUrl::App(query.into()))
+        .title("USBMode Mirror")
+        .inner_size(406.0, 790.0)
+        .min_inner_size(280.0, 480.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .resizable(true)
+        .center()
+        .build()
+        .map_err(|e| format!("Failed to open mirror window: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn resize_mirror_window(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("mirror") {
+        let clamped_w = width.clamp(280.0, 1400.0);
+        let clamped_h = height.clamp(320.0, 1100.0);
+        w.set_size(tauri::LogicalSize::new(clamped_w, clamped_h))
+            .map_err(|e| format!("Failed to resize mirror window: {}", e))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_mirror_window_always_on_top(app: AppHandle, on_top: bool) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("mirror") {
+        w.set_always_on_top(on_top)
+            .map_err(|e| format!("Failed to update always-on-top: {}", e))?;
+    }
+    Ok(())
+}
+
+fn decode_base64_std(input: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        return Err("Invalid base64 length".into());
+    }
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("Invalid base64 character".into()),
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn copy_png_to_clipboard(png_base64: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = decode_base64_std(&png_base64)?;
+        if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+            return Err("Invalid PNG data".into());
+        }
+        let tmp_path = std::env::temp_dir().join(format!(
+            "usbmode-clip-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        fs::write(&tmp_path, &bytes)
+            .map_err(|e| format!("Failed to stage screenshot for clipboard: {}", e))?;
+
+        let result: Result<(), String> = (|| {
+            #[cfg(target_os = "macos")]
+            {
+                let path_str = tmp_path.to_string_lossy();
+                let script = format!(
+                    "set the clipboard to (read (POSIX file \"{}\") as «class PNGf»)",
+                    path_str.replace('\\', "\\\\").replace('"', "\\\"")
+                );
+                let status = Command::new("/usr/bin/osascript")
+                    .arg("-e")
+                    .arg(&script)
+                    .status()
+                    .map_err(|e| format!("Failed to copy PNG via osascript: {}", e))?;
+                if !status.success() {
+                    return Err("macOS clipboard copy failed".into());
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let ok = Command::new("wl-copy")
+                    .args(["--type", "image/png"])
+                    .stdin(fs::File::open(&tmp_path).map_err(|e| e.to_string())?)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+                    || Command::new("xclip")
+                        .args(["-selection", "clipboard", "-t", "image/png", "-i"])
+                        .arg(&tmp_path)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                if !ok {
+                    return Err("Install wl-copy or xclip to copy PNG screenshots".into());
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                let escaped = escape_ps_single_quoted(&tmp_path.to_string_lossy())?;
+                let script = format!(
+                    "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile('{}'); [System.Windows.Forms.Clipboard]::SetImage($img); $img.Dispose()",
+                    escaped
+                );
+                let encoded = encode_powershell_utf16le_base64(&script);
+                let status = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                    .map_err(|e| format!("Failed to copy PNG on Windows: {}", e))?;
+                if !status.success() {
+                    return Err("Windows clipboard copy failed".into());
+                }
+                Ok(())
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            {
+                Err("Native image clipboard copy is not supported on this OS".into())
+            }
+        })();
+
+        let _ = fs::remove_file(&tmp_path);
+        result
+    })
+    .await
+    .map_err(|e| format!("Clipboard task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn save_png_bytes(path: String, png_base64: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = decode_base64_std(&png_base64)?;
+        if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+            return Err("Invalid PNG data".into());
+        }
+        let target = PathBuf::from(path.trim());
+        fs::write(&target, &bytes).map_err(|e| format!("Failed to save PNG: {}", e))?;
+        Ok(target.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Save PNG task failed: {}", e))?
+}
+
+#[tauri::command]
+fn close_mirror_window(app: AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("mirror") {
+        let _ = w.close();
+    }
+    Ok(())
 }
 
 fn wait_for_daemon_auth(token: &str, timeout_ms: u64) -> bool {
@@ -613,7 +950,14 @@ fn reset_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Strin
             );
         }
     }
-    start_user_daemon(app, session)
+    let daemon_res = start_user_daemon(app, session)?;
+    // Also restart the unprivileged mirror helper if bundled so Mirror recovers cleanly too.
+    if find_mirror_helper_binary(app).is_ok() {
+        post_loopback_endpoint(MIRROR_ADDR, "/api/mirror/shutdown", &session.token);
+        std::thread::sleep(Duration::from_millis(180));
+        start_mirror_helper_locked(app, session)?;
+    }
+    Ok(daemon_res)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1038,10 +1382,22 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the window cleanly disconnects the tunnel, terminates usbmode-daemon,
-            // and exits the app completely (use minimize or menu bar icon to hide while connected).
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 let app = window.app_handle();
+                if window.label() == "mirror" {
+                    // Closing the pop-out Mirror window stops the mirror stream without closing USBMode.
+                    if let Some(session) = app.try_state::<DaemonSession>() {
+                        let tok = session.token.clone();
+                        std::thread::spawn(move || {
+                            post_loopback_endpoint(MIRROR_ADDR, "/api/mirror/stop", &tok);
+                        });
+                    }
+                    return;
+                }
+                // Closing the main window cleanly disconnects the tunnel, stops helpers, and exits.
+                if let Some(mirror_win) = app.get_webview_window("mirror") {
+                    let _ = mirror_win.close();
+                }
                 if let Some(session) = app.try_state::<DaemonSession>() {
                     request_daemon_shutdown_once(&session.token);
                 }
@@ -1051,6 +1407,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_daemon_token,
             ensure_daemon,
+            ensure_mirror_helper,
+            open_mirror_window,
+            resize_mirror_window,
+            set_mirror_window_always_on_top,
+            copy_png_to_clipboard,
+            save_png_bytes,
+            close_mirror_window,
             reset_daemon,
             elevate_daemon,
             set_tray_title,

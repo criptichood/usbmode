@@ -3,6 +3,7 @@
     "targets": ["nsis", "msi"],
     "resources": {
       "../../../bin/usbmode-daemon.exe": "usbmode-daemon.exe",
+      "../../../bin/usbmode-mirror-helper.exe": "usbmode-mirror-helper.exe",
       "../../../bin/wintun.dll": "wintun.dll"
     }
   }
