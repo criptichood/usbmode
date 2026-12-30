@@ -2,6 +2,18 @@
 
 All notable changes to **USBMode** follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] — Data Usage Analytics, Security Hardening & Cross-OS Reliability
+* **Data Usage Tab (`GET /api/usage`):** Tracks completed and live active tunnel sessions locally across restarts with daily/weekly/monthly/all-time/custom date ranges, per-device breakdowns, activity chart, corrupt-ledger backup (`usage.json.corrupt-*`), and bounded 2,000-session retention.
+* **Privilege & Elevation Security Hardening (P0/P1):**
+  * Eliminated symlink-following `chown` / `chmod` TOCTOU vectors in the usage ledger (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `fchown(2)`, 16 MiB cap), temp-file handoffs (`WriteTempFileForRealUser`, `FinalizeTempFileForRealUser`), and Unix/Windows log file opening (`O_CLOEXEC` / `FILE_FLAG_OPEN_REPARSE_POINT`).
+  * Replaced nested double-quoted Windows UAC PowerShell commands with UTF-16LE Base64 `-EncodedCommand` and rejected control characters in macOS AppleScript elevation strings.
+  * Hardened Windows private runtime/token directories with user-SID `icacls` DACLs, 8.3 short-name expansion (`GetLongPathName`), ADS/reparse-point blocking, and WireGuard Authenticode verification for `wintun.dll`.
+  * Added Linux `SO_PEERCRED` UID verification on the Android abstract Unix socket (`@usbmode_*`), case-insensitive macOS `isForbiddenSystemPath` checks, chunked POST `Content-Type` enforcement, and `51-usbmode-android.rules` (`MODE="0660"`, `< 73-seat-late.rules`).
+* **Reliability & UX Fixes:**
+  * Added cross-platform single-instance lock (`app.lock`), non-blocking `async` Tauri daemon commands (`spawn_blocking`), SSE 15s keepalives + eviction cleanup + 35s client watchdog, and `Service` connect/disconnect/watcher sequence guards (`connectSeq`, `sync.WaitGroup`).
+  * Fixed Windows `reveal_in_finder` verbatim `\\?\` prefix handling, live session visibility in `DataUsagePanel`, HTTP 207 partial-success upload/push results with per-daemon file-op concurrency cap, plain HTTP proxy >15s upload timeouts, `ListFiles` error handling, and spaces in category subfolder inputs.
+  * Required all 3-OS platform installers (`dmg`, `AppImage`, `deb`, `exe`, `msi`) to succeed before GitHub Actions publishes a release.
+
 ## [0.7.0] — File Explorer UX Overhaul, Native Drag-and-Drop, Transfer History & 3-OS Release CI
 * **Sticky Bottom Multi-Select Bar:** Moved bulk **Download (N)**, **Delete**, and **Clear** controls to a sticky footer bar at the bottom of the file list so selected items can be acted on immediately without scrolling back up.
 * **Native OS Drag-and-Drop (`POST /api/files/push-paths`):** Wired Tauri v2's `onDragDropEvent` so dragging files or whole folders from macOS Finder, Windows Explorer, or Linux Files displays a clear drop overlay naming the exact destination folder on the phone and pushes directly over USB via `adb push` with a live progress spinner.

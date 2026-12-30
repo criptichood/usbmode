@@ -206,7 +206,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [go-test, frontend-check, bundle-desktop]
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.go-test.result == 'success' && needs.frontend-check.result == 'success' }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && needs.go-test.result == 'success' && needs.frontend-check.result == 'success' && needs.bundle-desktop.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -232,6 +232,12 @@ jobs:
             echo "ERROR: No release installers were produced by bundle-desktop." >&2
             exit 1
           fi
+          for ext in dmg AppImage deb exe msi; do
+            if ! find release-assets -maxdepth 1 -name "*.${ext}" | grep -q .; then
+              echo "ERROR: Missing expected *.${ext} release asset." >&2
+              exit 1
+            fi
+          done
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
           ls -lh release-assets/
           cat release-assets/SHA256SUMS.txt

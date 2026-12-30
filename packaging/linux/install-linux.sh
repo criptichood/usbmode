@@ -4,8 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "==> Installing Android USB udev rules for USBMode..."
-sudo cp "$SCRIPT_DIR/99-usbmode-android.rules" /etc/udev/rules.d/99-usbmode-android.rules
-sudo chmod 644 /etc/udev/rules.d/99-usbmode-android.rules
+sudo rm -f /etc/udev/rules.d/99-usbmode-android.rules
+sudo cp "$SCRIPT_DIR/51-usbmode-android.rules" /etc/udev/rules.d/51-usbmode-android.rules
+sudo chmod 644 /etc/udev/rules.d/51-usbmode-android.rules
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 

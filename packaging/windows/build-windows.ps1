@@ -33,7 +33,14 @@ if (-not (Test-Path "bin\wintun.dll")) {
     Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath
     if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-    Copy-Item -Path (Join-Path $extractDir "wintun\bin\amd64\wintun.dll") -Destination "bin\wintun.dll" -Force
+    $extractedDll = Join-Path $extractDir "wintun\bin\amd64\wintun.dll"
+    $sig = Get-AuthenticodeSignature -FilePath $extractedDll
+    if ($sig.Status -ne "Valid" -or -not ($sig.SignerCertificate.Subject -like "*WireGuard*")) {
+        Remove-Item -Force $zipPath
+        Remove-Item -Recurse -Force $extractDir
+        throw "Wintun DLL Authenticode verification failed (status=$($sig.Status), signer=$($sig.SignerCertificate.Subject))"
+    }
+    Copy-Item -Path $extractedDll -Destination "bin\wintun.dll" -Force
     Remove-Item -Force $zipPath
     Remove-Item -Recurse -Force $extractDir
 }
