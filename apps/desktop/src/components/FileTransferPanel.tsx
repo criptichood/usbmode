@@ -293,10 +293,23 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
         `Uploading ${paths.length} ${paths.length === 1 ? 'item' : 'items'} → ${humanCurrentLocation}...`
       );
       try {
-        const uploaded = await pushLocalPaths(paths, targetDir, dev.serial);
-        recordUploadResults(uploaded, humanCurrentLocation);
-        onActivity();
-        await loadDirectory(targetDir);
+        const { uploaded, failed } = await pushLocalPaths(paths, targetDir, dev.serial);
+        if (uploaded.length > 0) {
+          recordUploadResults(uploaded, humanCurrentLocation);
+          onActivity();
+          if (currentPathRef.current === targetDir && deviceRef.current?.serial === dev.serial) {
+            await loadDirectory(targetDir);
+          }
+        }
+        if (failed.length > 0) {
+          const total = uploaded.length + failed.length;
+          onError(
+            uploaded.length > 0
+              ? `Uploaded ${uploaded.length} of ${total} items (${failed.length} failed: ${failed[0].error})`
+              : failed[0].error,
+            failed[0].code
+          );
+        }
       } catch (err) {
         onError(err instanceof Error ? err.message : String(err), getErrorCode(err));
       } finally {
@@ -395,11 +408,26 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
     setTransferring(
       `Uploading ${files.length} ${files.length === 1 ? 'file' : 'files'} → ${humanCurrentLocation}...`
     );
+    const targetDir = currentPath;
+    const targetSerial = device.serial;
     try {
-      const uploaded = await uploadDeviceFiles(files, currentPath, device.serial);
-      recordUploadResults(uploaded, humanCurrentLocation);
-      onActivity();
-      await loadDirectory(currentPath);
+      const { uploaded, failed } = await uploadDeviceFiles(files, targetDir, targetSerial);
+      if (uploaded.length > 0) {
+        recordUploadResults(uploaded, humanCurrentLocation);
+        onActivity();
+        if (currentPathRef.current === targetDir && deviceRef.current?.serial === targetSerial) {
+          await loadDirectory(targetDir);
+        }
+      }
+      if (failed.length > 0) {
+        const total = uploaded.length + failed.length;
+        onError(
+          uploaded.length > 0
+            ? `Uploaded ${uploaded.length} of ${total} files (${failed.length} failed: ${failed[0].error})`
+            : failed[0].error,
+          failed[0].code
+        );
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err), getErrorCode(err));
     } finally {

@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ const TRAY_ID: &str = "usbmode-tray";
 // Serializes daemon lifecycle commands so the startup thread, React StrictMode
 // double-effects, and rapid button clicks can never spawn competing daemons.
 static DAEMON_OP_LOCK: Mutex<()> = Mutex::new(());
+static SHUTDOWN_SENT: AtomicBool = AtomicBool::new(false);
 
 fn with_daemon_lock<T>(f: impl FnOnce() -> T) -> T {
     let _guard = DAEMON_OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -32,6 +34,36 @@ struct DaemonSession {
     usage_path: PathBuf,
 }
 
+#[allow(dead_code)]
+struct InstanceLockGuard(fs::File);
+
+fn acquire_single_instance_lock(app: &AppHandle) -> Result<Option<InstanceLockGuard>, String> {
+    let runtime_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve app cache dir: {}", e))?
+        .join("run");
+    ensure_private_dir(&runtime_dir)?;
+    let lock_path = runtime_dir.join("app.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() {
+            return Err("Refusing symlink for app.lock".into());
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("Failed to open app.lock: {}", e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(InstanceLockGuard(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(e) => Err(format!("Failed to lock app.lock: {}", e)),
+    }
+}
+
 fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
@@ -43,30 +75,142 @@ fn generate_session_token() -> String {
     hex
 }
 
+#[cfg(target_os = "windows")]
+fn current_windows_user_sid() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let out = Command::new("whoami.exe")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    // Format: "DOMAIN\User","S-1-5-21-..."
+    let sid = line.trim().rsplit(',').next()?.trim().trim_matches('"');
+    if sid.starts_with("S-1-")
+        && sid
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == 'S' || c == '-')
+    {
+        Some(sid.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn harden_windows_private_acl(path: &Path, is_dir: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let sid = match current_windows_user_sid() {
+        Some(s) => s,
+        None => return Ok(()), // Best-effort if whoami unavailable in restricted env
+    };
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let icacls = PathBuf::from(sys_root).join("System32").join("icacls.exe");
+    let inherit = if is_dir { "(OI)(CI)F" } else { "F" };
+    let user_grant = format!("*{}:{}", sid, inherit);
+    let system_grant = format!("*S-1-5-18:{}", inherit);
+    let admins_grant = format!("*S-1-5-32-544:{}", inherit);
+    let status = Command::new(icacls)
+        .arg(path)
+        .args([
+            "/inheritance:r",
+            "/grant:r",
+            &user_grant,
+            "/grant:r",
+            &system_grant,
+            "/grant:r",
+            &admins_grant,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("Failed to harden Windows ACL on {}: {}", path.display(), e))?;
+    if !status.success() {
+        return Err(format!(
+            "icacls failed to restrict permissions on {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Refusing symlink or non-directory private path: {}",
+                    dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .map_err(|err| format!("Failed to create private runtime dir: {}", err))?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(dir)
+                    .map_err(|err| format!("Failed to create runtime dir: {}", err))?;
+            }
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|err| format!("Failed to verify private runtime dir: {}", err))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "Private runtime dir resolved to symlink or non-directory: {}",
+                    dir.display()
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect private runtime dir {}: {}",
+                dir.display(),
+                e
+            ));
+        }
+    }
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !dir.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)
-                .map_err(|e| format!("Failed to create private runtime dir: {}", e))?;
+        use std::os::unix::fs::PermissionsExt;
+        // Re-verify non-symlink before setting mode 0700.
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|e| format!("Failed to inspect private runtime dir: {}", e))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("Refusing symlink private path: {}", dir.display()));
         }
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
     {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create runtime dir: {}", e))?;
+        harden_windows_private_acl(dir, true)?;
     }
     Ok(())
 }
 
 fn write_private_token_file(path: &Path, token: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let pmeta = fs::symlink_metadata(parent)
+            .map_err(|e| format!("Failed to inspect token parent dir: {}", e))?;
+        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+            return Err("Refusing to write daemon token inside symlink directory".into());
+        }
+    }
     // Remove any existing file/symlink before creating a fresh 0600 file.
-    if path.exists() || path.symlink_metadata().is_ok() {
+    if path.symlink_metadata().is_ok() {
         let _ = fs::remove_file(path);
     }
     #[cfg(unix)]
@@ -90,6 +234,9 @@ fn write_private_token_file(path: &Path, token: &str) -> Result<(), String> {
             .map_err(|e| format!("Failed to create daemon token file: {}", e))?;
         f.write_all(token.as_bytes())
             .map_err(|e| format!("Failed to write daemon token file: {}", e))?;
+        drop(f);
+        #[cfg(target_os = "windows")]
+        harden_windows_private_acl(path, false)?;
     }
     Ok(())
 }
@@ -241,11 +388,23 @@ fn post_daemon_endpoint(path: &str, token: &str) {
     if let Ok(mut stream) =
         TcpStream::connect_timeout(&DAEMON_ADDR.parse().unwrap(), Duration::from_millis(400))
     {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
         let req = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             path, DAEMON_ADDR, token
         );
-        let _ = stream.write_all(req.as_bytes());
+        if stream.write_all(req.as_bytes()).is_ok() {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 256];
+            let _ = stream.read(&mut drain);
+        }
+    }
+}
+
+fn request_daemon_shutdown_once(token: &str) {
+    if !SHUTDOWN_SENT.swap(true, Ordering::SeqCst) {
+        request_daemon_shutdown(token);
     }
 }
 
@@ -414,13 +573,26 @@ fn get_daemon_token(session: State<'_, DaemonSession>) -> String {
 }
 
 #[tauri::command]
-fn ensure_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<String, String> {
-    with_daemon_lock(|| start_user_daemon(&app, &session))
+async fn ensure_daemon(
+    app: AppHandle,
+    session: State<'_, DaemonSession>,
+) -> Result<String, String> {
+    let session = session.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_daemon_lock(|| start_user_daemon(&app, &session))
+    })
+    .await
+    .map_err(|e| format!("Daemon task failed: {}", e))?
 }
 
 #[tauri::command]
-fn reset_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<String, String> {
-    with_daemon_lock(|| reset_daemon_locked(&app, &session))
+async fn reset_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<String, String> {
+    let session = session.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_daemon_lock(|| reset_daemon_locked(&app, &session))
+    })
+    .await
+    .map_err(|e| format!("Daemon reset task failed: {}", e))?
 }
 
 fn reset_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<String, String> {
@@ -452,8 +624,92 @@ fn sanitize_posix_username(raw: &str) -> String {
 }
 
 #[tauri::command]
-fn elevate_daemon(app: AppHandle, session: State<'_, DaemonSession>) -> Result<String, String> {
-    with_daemon_lock(|| elevate_daemon_locked(&app, &session))
+async fn elevate_daemon(
+    app: AppHandle,
+    session: State<'_, DaemonSession>,
+) -> Result<String, String> {
+    let session = session.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_daemon_lock(|| elevate_daemon_locked(&app, &session))
+    })
+    .await
+    .map_err(|e| format!("Elevation task failed: {}", e))?
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_macos_applescript_shell_command(shell_cmd: &str) -> Result<String, String> {
+    if shell_cmd
+        .chars()
+        .any(|c| c == '\0' || c == '\r' || c == '\n')
+    {
+        return Err("Refusing elevation command containing control characters".into());
+    }
+    Ok(format!(
+        "do shell script \"{}\" with administrator privileges",
+        shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn encode_powershell_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn escape_ps_single_quoted(s: &str) -> Result<String, String> {
+    if s.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+        return Err("Refusing path containing control characters for elevation".into());
+    }
+    Ok(s.replace(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "''"))
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_elevate_ps_command(
+    bin: &str,
+    addr: &str,
+    token_path: &str,
+    log_path: &str,
+    usage_path: &str,
+    parent_pid: &str,
+) -> Result<String, String> {
+    let inner_script = format!(
+        "Stop-Process -Name usbmode-daemon -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 350; Start-Process -FilePath '{}' -ArgumentList '--addr','{}','--token-file','{}','--log-file','{}','--usage-file','{}','--parent-pid','{}' -WindowStyle Hidden",
+        escape_ps_single_quoted(bin)?,
+        escape_ps_single_quoted(addr)?,
+        escape_ps_single_quoted(token_path)?,
+        escape_ps_single_quoted(log_path)?,
+        escape_ps_single_quoted(usage_path)?,
+        escape_ps_single_quoted(parent_pid)?,
+    );
+    let encoded_inner = encode_powershell_utf16le_base64(&inner_script);
+    Ok(format!(
+        "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-EncodedCommand','{}' -Verb RunAs -WindowStyle Hidden",
+        encoded_inner
+    ))
 }
 
 fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<String, String> {
@@ -486,10 +742,7 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
             "/usr/bin/pkill -TERM -x usbmode-daemon 2>/dev/null || true; sleep 0.4; /usr/bin/pkill -KILL -x usbmode-daemon 2>/dev/null || true; sleep 0.1; SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --usage-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
             user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, escaped_usage, parent_pid
         );
-        let applescript = format!(
-            "do shell script \"{}\" with administrator privileges",
-            shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
-        );
+        let applescript = build_macos_applescript_shell_command(&shell_cmd)?;
 
         let status = Command::new("/usr/bin/osascript")
             .arg("-e")
@@ -532,22 +785,14 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-        let escape_ps = |s: &str| {
-            s.replace('\'', "''")
-                .replace('\u{2018}', "''")
-                .replace('\u{2019}', "''")
-                .replace('\u{201A}', "''")
-                .replace('\u{201B}', "''")
-        };
-        let ps_cmd = format!(
-            "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-Command',\"Stop-Process -Name usbmode-daemon -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 350; Start-Process -FilePath '{}' -ArgumentList '--addr','{}','--token-file','{}','--log-file','{}','--usage-file','{}','--parent-pid','{}' -WindowStyle Hidden\" -Verb RunAs -WindowStyle Hidden",
-            escape_ps(&bin_str),
+        let ps_cmd = build_windows_elevate_ps_command(
+            &bin_str,
             DAEMON_ADDR,
-            escape_ps(&token_path_str),
-            escape_ps(&log_path_str),
-            escape_ps(&usage_path_str),
-            parent_pid,
-        );
+            &token_path_str,
+            &log_path_str,
+            &usage_path_str,
+            &parent_pid,
+        )?;
         let status = Command::new("powershell.exe")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
             .creation_flags(CREATE_NO_WINDOW)
@@ -577,7 +822,10 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
         if log_tail.is_empty() {
             Err("Elevated usbmode-daemon failed to start (ensure wintun.dll is present on Windows or check the daemon log)".into())
         } else {
-            Err(format!("Elevated usbmode-daemon failed to start: {}", log_tail))
+            Err(format!(
+                "Elevated usbmode-daemon failed to start: {}",
+                log_tail
+            ))
         }
     }
 }
@@ -654,6 +902,18 @@ async fn pick_save_file(
     Ok(picked.map(|h| h.path().to_string_lossy().to_string()))
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn validate_windows_reveal_path(canon_str: &str) -> Result<String, String> {
+    if canon_str.starts_with(r"\\?\UNC\") {
+        return Err("Refusing to open network UNC path.".into());
+    }
+    let clean = canon_str.strip_prefix(r"\\?\").unwrap_or(canon_str);
+    if clean.starts_with(r"\\") {
+        return Err("Refusing to open network UNC path.".into());
+    }
+    Ok(clean.to_string())
+}
+
 #[tauri::command]
 fn reveal_in_finder(path: String) -> Result<(), String> {
     let canonical = fs::canonicalize(path.trim())
@@ -683,12 +943,10 @@ fn reveal_in_finder(path: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        if canon_str.starts_with(r"\\?\UNC\") || canon_str.starts_with(r"\\") {
-            return Err("Refusing to open network UNC path.".into());
-        }
-        let clean = canon_str.strip_prefix(r"\\?\").unwrap_or(&canon_str);
+        let clean = validate_windows_reveal_path(&canon_str)?;
         Command::new("explorer.exe")
-            .arg(format!("/select,{}", clean))
+            .arg("/select,")
+            .arg(&clean)
             .spawn()
             .map_err(|e| format!("Failed to reveal in Explorer: {}", e))?;
     }
@@ -757,8 +1015,18 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
-            let session = init_daemon_session(&handle)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+            match acquire_single_instance_lock(&handle).map_err(std::io::Error::other)? {
+                Some(lock_guard) => {
+                    app.manage(lock_guard);
+                }
+                None => {
+                    // Another USBMode instance is already running; exit cleanly without
+                    // managing DaemonSession so our exit handler never kills its daemon.
+                    handle.exit(0);
+                    return Ok(());
+                }
+            }
+            let session = init_daemon_session(&handle).map_err(std::io::Error::other)?;
             app.manage(session.clone());
             let _ = setup_tray(&handle, session.token.clone());
             // Best-effort auto-start authenticated daemon in background when desktop app opens
@@ -775,7 +1043,7 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 let app = window.app_handle();
                 if let Some(session) = app.try_state::<DaemonSession>() {
-                    request_daemon_shutdown(&session.token);
+                    request_daemon_shutdown_once(&session.token);
                 }
                 app.exit(0);
             }
@@ -795,8 +1063,86 @@ pub fn run() {
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(session) = app_handle.try_state::<DaemonSession>() {
-                    request_daemon_shutdown(&session.token);
+                    request_daemon_shutdown_once(&session.token);
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_utf16le_base64_matches_known_vector() {
+        // "hi" in UTF-16LE is [0x68, 0x00, 0x69, 0x00] -> Base64 "aABpAA=="
+        assert_eq!(encode_powershell_utf16le_base64("hi"), "aABpAA==");
+    }
+
+    #[test]
+    fn windows_elevate_command_neutralizes_shell_metacharacters() {
+        let cmd = build_windows_elevate_ps_command(
+            r#"C:\Users\Al$ce$(calc)`"'\bin\usbmode-daemon.exe"#,
+            "127.0.0.1:47192",
+            r"C:\Users\Al$ce\daemon.token",
+            r"C:\Users\Al$ce\daemon.log",
+            r"C:\Users\Al$ce\usage.json",
+            "4242",
+        )
+        .expect("should build encoded command");
+        assert!(cmd.contains("'-EncodedCommand','"));
+        assert!(!cmd.contains("$"));
+        assert!(!cmd.contains('`'));
+        assert!(!cmd.contains('"'));
+    }
+
+    #[test]
+    fn windows_elevate_command_rejects_control_chars() {
+        let err = build_windows_elevate_ps_command(
+            "C:\\bad\npath\\daemon.exe",
+            "127.0.0.1:47192",
+            "C:\\t",
+            "C:\\l",
+            "C:\\u",
+            "123",
+        )
+        .unwrap_err();
+        assert!(err.contains("control characters"));
+    }
+
+    #[test]
+    fn applescript_elevation_rejects_newlines() {
+        assert!(build_macos_applescript_shell_command("echo ok").is_ok());
+        assert!(build_macos_applescript_shell_command("echo bad\nrm -rf /").is_err());
+        assert!(build_macos_applescript_shell_command("echo bad\rwhoami").is_err());
+    }
+
+    #[test]
+    fn windows_reveal_path_accepts_verbatim_local_and_rejects_unc() {
+        let local = validate_windows_reveal_path(r"\\?\C:\Users\Alice\Downloads\video,1.mp4")
+            .expect("verbatim local path should be accepted");
+        assert_eq!(local, r"C:\Users\Alice\Downloads\video,1.mp4");
+        assert!(validate_windows_reveal_path(r"\\?\UNC\server\share\file.txt").is_err());
+        assert!(validate_windows_reveal_path(r"\\server\share\file.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_refuses_symlink() {
+        let base = std::env::temp_dir().join(format!("usbmode-sec01-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let victim = base.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let res = ensure_private_dir(&link);
+        assert!(res.is_err(), "expected symlink dir to be rejected");
+
+        let real_sub = base.join("real");
+        ensure_private_dir(&real_sub).expect("real dir should succeed");
+        assert!(real_sub.is_dir());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

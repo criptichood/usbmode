@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Terminal } from 'lucide-react';
 import { formatTime } from '../format';
 import type { LogEntry } from '../types';
@@ -23,6 +23,13 @@ export function LogDrawer({
   onToggle,
 }: LogDrawerProps) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const visibleLogs = activeTab === 'errors' ? errorLogs : connectionLogs;
 
@@ -33,7 +40,8 @@ export function LogDrawer({
     try {
       await navigator.clipboard.writeText(text || '(empty)');
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1600);
     } catch {
       // Clipboard fallback ignored if blocked
     }

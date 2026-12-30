@@ -49,6 +49,15 @@ export function DownloadSettingsPanel({
   };
 
   const handleUpdateRuleFolder = (id: string, folder: string) => {
+    // Allow typing spaces mid-edit; strip only unsafe path characters here and trim on blur.
+    const draft = folder.replace(/[/\\<>:"|?*\x00-\x1f]/g, '').replace(/\.\./g, '');
+    onChange({
+      ...settings,
+      rules: settings.rules.map((r) => (r.id === id ? { ...r, folder: draft } : r)),
+    });
+  };
+
+  const handleCommitRuleFolder = (id: string, folder: string) => {
     const safeFolder = sanitizeSubfolderName(folder);
     onChange({
       ...settings,
@@ -205,6 +214,7 @@ export function DownloadSettingsPanel({
                   value={rule.folder}
                   aria-label="Category subfolder name"
                   onChange={(e) => handleUpdateRuleFolder(rule.id, e.target.value)}
+                  onBlur={(e) => handleCommitRuleFolder(rule.id, e.target.value)}
                   className="card-surface w-24 shrink-0 rounded-md px-2 py-1 text-[11px] font-medium"
                 />
                 <input

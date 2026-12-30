@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -96,46 +96,70 @@ function UsageBars({ buckets }: { buckets: UsageBucket[] }) {
 
 export function DataUsagePanel({ onError }: DataUsagePanelProps) {
   const [data, setData] = useState<UsageData | null>(null);
+  const [fetchedAt, setFetchedAt] = useState<number>(() => Date.now());
   const [loading, setLoading] = useState(true);
   const [rangeId, setRangeId] = useState<UsageRangeId>('all');
   const [customStart, setCustomStart] = useState(() =>
     toDateInputValue(Date.now() - 29 * 86_400_000)
   );
   const [customEnd, setCustomEnd] = useState(() => toDateInputValue(Date.now()));
+  const lastErrorRef = useRef<string | null>(null);
 
-  const loadUsage = useCallback(async () => {
+  const loadUsage = useCallback(async (): Promise<boolean> => {
     try {
       const usage = await fetchUsage();
       setData(usage);
+      setFetchedAt(Date.now());
+      lastErrorRef.current = null;
+      return true;
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err), getErrorCode(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (lastErrorRef.current !== msg) {
+        lastErrorRef.current = msg;
+        onError(msg, getErrorCode(err));
+      }
+      return false;
     } finally {
       setLoading(false);
     }
   }, [onError]);
 
   useEffect(() => {
-    void loadUsage();
-    const timer = setInterval(() => {
-      void loadUsage();
-    }, 10_000);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let delayMs = 10_000;
+
+    const poll = async () => {
+      const ok = await loadUsage();
+      if (cancelled) return;
+      delayMs = ok ? 10_000 : Math.min(delayMs * 2, 60_000);
+      timer = setTimeout(() => {
+        void poll();
+      }, delayMs);
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [loadUsage]);
 
+  const customRangeInvalid = rangeId === 'custom' && Boolean(customStart && customEnd && customStart > customEnd);
   const allSessions = useMemo(() => allUsageSessions(data), [data]);
   const range = useMemo(
-    () => buildUsageRange(rangeId, new Date(), customStart, customEnd),
-    [rangeId, customStart, customEnd]
+    () => buildUsageRange(rangeId, new Date(fetchedAt), customStart, customEnd),
+    [rangeId, fetchedAt, customStart, customEnd]
   );
   const filtered = useMemo(
-    () => filterUsageSessions(allSessions, range.startMs, range.endMs),
-    [allSessions, range.startMs, range.endMs]
+    () => (customRangeInvalid ? [] : filterUsageSessions(allSessions, range.startMs, range.endMs)),
+    [allSessions, range.startMs, range.endMs, customRangeInvalid]
   );
   const totals = useMemo(() => summarizeUsage(filtered), [filtered]);
   const devices = useMemo(() => aggregateUsageByDevice(filtered), [filtered]);
   const buckets = useMemo(
-    () => buildUsageBuckets(filtered, range, new Date()),
-    [filtered, range]
+    () => buildUsageBuckets(filtered, range, new Date(fetchedAt)),
+    [filtered, range, fetchedAt]
   );
   const recentSessions = useMemo(
     () => [...filtered].sort((a, b) => b.started_at - a.started_at).slice(0, 40),
@@ -233,6 +257,11 @@ export function DataUsagePanel({ onError }: DataUsagePanelProps) {
                   />
                 </label>
               </div>
+            )}
+            {customRangeInvalid && (
+              <p className="mt-1.5 text-[11px] font-medium text-amber-400" role="alert">
+                Start date must be on or before end date.
+              </p>
             )}
 
             {/* Summary tiles */}

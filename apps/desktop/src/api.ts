@@ -182,9 +182,26 @@ export function subscribeDaemonEvents(
   let stopped = false;
   let controller: AbortController | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let backoffMs = 1000;
+  const WATCHDOG_MS = 35_000; // Server sends : ping every 15s
+
+  const clearWatchdog = () => {
+    if (watchdogTimer) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
+  };
+
+  const resetWatchdog = (ctrl: AbortController) => {
+    clearWatchdog();
+    watchdogTimer = setTimeout(() => {
+      ctrl.abort();
+    }, WATCHDOG_MS);
+  };
 
   const scheduleReconnect = () => {
+    clearWatchdog();
     if (stopped) return;
     onOffline();
     if (retryTimer) clearTimeout(retryTimer);
@@ -197,12 +214,14 @@ export function subscribeDaemonEvents(
 
   const connect = async () => {
     if (stopped) return;
-    controller = new AbortController();
+    const ctrl = new AbortController();
+    controller = ctrl;
+    resetWatchdog(ctrl);
     try {
       const headers = await daemonHeaders({ Accept: 'text/event-stream' });
       const res = await fetch(`${DAEMON_URL}/api/events`, {
         headers,
-        signal: controller.signal,
+        signal: ctrl.signal,
       });
       if (!res.ok || !res.body) {
         scheduleReconnect();
@@ -214,8 +233,10 @@ export function subscribeDaemonEvents(
       let buffer = '';
 
       while (!stopped) {
+        resetWatchdog(ctrl);
         const { done, value } = await reader.read();
         if (done) break;
+        resetWatchdog(ctrl);
         buffer += decoder.decode(value, { stream: true });
 
         let boundary: number;
@@ -254,6 +275,7 @@ export function subscribeDaemonEvents(
 
   return () => {
     stopped = true;
+    clearWatchdog();
     if (retryTimer) clearTimeout(retryTimer);
     controller?.abort();
   };
@@ -379,31 +401,41 @@ export async function listDeviceFiles(
   };
 }
 
+export interface BatchUploadResult {
+  uploaded: TransferResult[];
+  failed: BatchFailure[];
+}
+
 export async function uploadDeviceFiles(
   files: File[],
   remoteDir: string,
   serial?: string
-): Promise<TransferResult[]> {
+): Promise<BatchUploadResult> {
   const form = new FormData();
   if (serial) form.append('serial', serial);
   form.append('path', remoteDir);
   for (const file of files) {
     form.append('files', file, file.name);
   }
-  const res = await fetch(`${DAEMON_URL}/api/files/upload`, {
+  const params = new URLSearchParams({ path: remoteDir });
+  if (serial) params.set('serial', serial);
+  const res = await fetch(`${DAEMON_URL}/api/files/upload?${params.toString()}`, {
     method: 'POST',
     headers: await daemonHeaders(),
     body: form,
   });
   const data = await parseJsonOrError(res, 'Upload failed');
-  return Array.isArray(data.uploaded) ? (data.uploaded as TransferResult[]) : [];
+  return {
+    uploaded: Array.isArray(data.uploaded) ? (data.uploaded as TransferResult[]) : [],
+    failed: Array.isArray(data.failed) ? (data.failed as BatchFailure[]) : [],
+  };
 }
 
 export async function pushLocalPaths(
   localPaths: string[],
   remoteDir: string,
   serial?: string
-): Promise<TransferResult[]> {
+): Promise<BatchUploadResult> {
   const res = await fetch(`${DAEMON_URL}/api/files/push-paths`, {
     method: 'POST',
     headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
@@ -414,7 +446,10 @@ export async function pushLocalPaths(
     }),
   });
   const data = await parseJsonOrError(res, 'USB push failed');
-  return Array.isArray(data.uploaded) ? (data.uploaded as TransferResult[]) : [];
+  return {
+    uploaded: Array.isArray(data.uploaded) ? (data.uploaded as TransferResult[]) : [],
+    failed: Array.isArray(data.failed) ? (data.failed as BatchFailure[]) : [],
+  };
 }
 
 export async function downloadDeviceFile(
@@ -458,6 +493,7 @@ export async function createDeviceFolder(remotePath: string, serial?: string): P
   const res = await fetch(`${DAEMON_URL}/api/files/mkdir`, {
     method: 'POST',
     headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
+    signal: timeoutSignal(30_000),
     body: JSON.stringify({ serial: serial || '', path: remotePath }),
   });
   await parseJsonOrError(res, 'Create folder failed');
@@ -467,6 +503,7 @@ export async function deleteDevicePath(remotePath: string, serial?: string): Pro
   const res = await fetch(`${DAEMON_URL}/api/files/delete`, {
     method: 'POST',
     headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
+    signal: timeoutSignal(30_000),
     body: JSON.stringify({ serial: serial || '', path: remotePath }),
   });
   await parseJsonOrError(res, 'Delete failed');
@@ -479,6 +516,7 @@ export async function deleteDevicePaths(
   const res = await fetch(`${DAEMON_URL}/api/files/delete-bulk`, {
     method: 'POST',
     headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
+    signal: timeoutSignal(60_000),
     body: JSON.stringify({ serial: serial || '', paths }),
   });
   const data = await parseJsonOrError(res, 'Delete failed');
