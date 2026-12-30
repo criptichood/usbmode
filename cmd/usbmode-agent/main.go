@@ -84,6 +84,12 @@ func main() {
 			}
 		}
 
+		if err := verifyUnixPeerAllowed(conn); err != nil {
+			log.Printf("security: %v", err)
+			_ = conn.Close()
+			continue
+		}
+
 		go serveYamuxSession(conn, handler)
 	}
 }

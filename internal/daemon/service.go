@@ -103,6 +103,7 @@ type Service struct {
 	lastConnectReq ConnectRequest
 	engine         *tunnel.Engine
 	connectCancel  context.CancelFunc
+	connectSeq     uint64
 	closed         bool
 	connectedAt    time.Time
 	lastError      string
@@ -270,6 +271,8 @@ func (s *Service) connect(ctx context.Context, req ConnectRequest, quietFailure 
 		cancel()
 		return snap, errors.New("tunnel is already active or connecting")
 	}
+	s.connectSeq++
+	seq := s.connectSeq
 	s.state = StateConnecting
 	s.mode = req.Mode
 	s.lastConnectReq = req
@@ -283,7 +286,9 @@ func (s *Service) connect(ctx context.Context, req ConnectRequest, quietFailure 
 	defer func() {
 		cancel()
 		s.mu.Lock()
-		s.connectCancel = nil
+		if s.connectSeq == seq {
+			s.connectCancel = nil
+		}
 		s.mu.Unlock()
 	}()
 
@@ -300,7 +305,7 @@ func (s *Service) connect(ctx context.Context, req ConnectRequest, quietFailure 
 	})
 	if err != nil {
 		s.mu.Lock()
-		if s.state == StateConnecting {
+		if s.connectSeq == seq && s.state == StateConnecting {
 			if errors.Is(err, context.Canceled) {
 				s.state = StateDisconnected
 				s.lastError = ""
@@ -322,7 +327,7 @@ func (s *Service) connect(ctx context.Context, req ConnectRequest, quietFailure 
 
 	dev := eng.Device()
 	s.mu.Lock()
-	if s.closed || s.state != StateConnecting {
+	if s.closed || s.connectSeq != seq || s.state != StateConnecting {
 		snap := s.snapshotLocked()
 		s.mu.Unlock()
 		eng.Close()
@@ -350,8 +355,10 @@ func (s *Service) connect(ctx context.Context, req ConnectRequest, quietFailure 
 	}
 	s.broadcast()
 
-	// Watch for unexpected USB disconnect / agent exit.
+	// Watch for unexpected USB disconnect / agent exit (tracked by s.wg so Close waits cleanly).
+	s.wg.Add(1)
 	go func(active *tunnel.Engine) {
+		defer s.wg.Done()
 		<-active.Closed()
 		endSnap := active.Metrics().Sample()
 		s.mu.Lock()
@@ -423,11 +430,11 @@ func (s *Service) Disconnect() error {
 	s.mu.Lock()
 	if s.engine == eng {
 		s.engine = nil
+		s.state = StateDisconnected
+		s.connectedAt = time.Time{}
+		s.lastError = ""
+		s.lastErrorCode = ""
 	}
-	s.state = StateDisconnected
-	s.connectedAt = time.Time{}
-	s.lastError = ""
-	s.lastErrorCode = ""
 	s.mu.Unlock()
 
 	s.addLog("info", "Disconnected cleanly.")
@@ -497,9 +504,10 @@ func (s *Service) Subscribe() (<-chan StatusSnapshot, func()) {
 
 	s.subMu.Lock()
 	if len(s.subscribers) >= maxSubscribers {
-		// Evict one existing stale slot if cap reached, or skip registration gracefully.
+		// Evict one existing stale slot and close its channel so its SSE handler exits cleanly.
 		for old := range s.subscribers {
 			delete(s.subscribers, old)
+			close(old)
 			break
 		}
 	}
@@ -508,7 +516,10 @@ func (s *Service) Subscribe() (<-chan StatusSnapshot, func()) {
 
 	unsubscribe := func() {
 		s.subMu.Lock()
-		delete(s.subscribers, ch)
+		if _, ok := s.subscribers[ch]; ok {
+			delete(s.subscribers, ch)
+			close(ch)
+		}
 		s.subMu.Unlock()
 	}
 	return ch, unsubscribe

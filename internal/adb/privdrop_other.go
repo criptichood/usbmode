@@ -15,7 +15,11 @@ func mkdirAsRealUser(dir string) error {
 	return os.MkdirAll(dir, 0o755)
 }
 
-func chownToRealUser(_ string) error {
+func chownFileToRealUser(_ *os.File) error {
+	return nil
+}
+
+func validatePlatformLocalHostPath(_, _, _ string) error {
 	return nil
 }
 

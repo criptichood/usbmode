@@ -36,11 +36,12 @@ func TestFinalizeTempFile(t *testing.T) {
 	if _, err := f.Write([]byte("streamed")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
+	if err := FinalizeTempFileForRealUser(f); err != nil {
+		_ = f.Close()
+		t.Fatalf("FinalizeTempFileForRealUser: %v", err)
+	}
 	if err := f.Close(); err != nil {
 		t.Fatalf("close: %v", err)
-	}
-	if err := FinalizeTempFileForRealUser(name); err != nil {
-		t.Fatalf("FinalizeTempFileForRealUser: %v", err)
 	}
 	got, err := os.ReadFile(name)
 	if err != nil || string(got) != "streamed" {

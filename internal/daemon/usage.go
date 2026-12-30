@@ -5,14 +5,20 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	maxUsageFileBytes = 16 << 20 // 16 MiB safety cap against DoS/OOM
+	maxUsageSessions  = 2000     // Bounded session history retention
 )
 
 // UsageSession is a single tunnel connection recorded for data-usage history.
@@ -96,12 +102,26 @@ func (s *UsageStore) load() {
 	if s == nil || s.path == "" {
 		return
 	}
-	raw, err := os.ReadFile(s.path)
+	f, err := openUsageReadOnlyNoFollow(s.path)
 	if err != nil {
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxUsageFileBytes+1))
+	_ = f.Close()
+	if err != nil || len(raw) > maxUsageFileBytes {
 		return
 	}
 	var parsed UsageData
 	if err := json.Unmarshal(raw, &parsed); err != nil {
+		// Preserve corrupt ledger for inspection instead of silently overwriting it.
+		if bad, berr := isSymlinkOrNonRegular(s.path); berr == nil && !bad {
+			backup := fmt.Sprintf("%s.corrupt-%s", s.path, time.Now().Format("20060102-150405"))
+			if rerr := os.Rename(s.path, backup); rerr == nil {
+				log.Printf("[usage] corrupt usage ledger backed up to %s: %v", backup, err)
+			} else {
+				log.Printf("[usage] corrupt usage ledger (%v); backup rename failed: %v", err, rerr)
+			}
+		}
 		return
 	}
 	if parsed.Version <= 0 {
@@ -198,6 +218,9 @@ func (s *UsageStore) FinishSession(rx, tx uint64, now time.Time) {
 	active.Active = false
 	if active.RxBytes > 0 || active.TxBytes > 0 || active.DurationSec > 0 {
 		s.data.Sessions = append(s.data.Sessions, *active)
+		if len(s.data.Sessions) > maxUsageSessions {
+			s.data.Sessions = append([]UsageSession(nil), s.data.Sessions[len(s.data.Sessions)-maxUsageSessions:]...)
+		}
 	}
 	s.data.Active = nil
 	s.saveLocked()
@@ -242,61 +265,56 @@ func (s *UsageStore) saveLocked() {
 		return
 	}
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := ensureSafeUsageDir(dir); err != nil {
+		log.Printf("[usage] refuse save: %v", err)
 		return
 	}
-	chownToInvokingUser(dir)
+	if bad, err := isSymlinkOrNonRegular(s.path); err != nil || bad {
+		log.Printf("[usage] refuse save to non-regular/symlink path %s (err=%v)", s.path, err)
+		return
+	}
 
 	payload, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
+		log.Printf("[usage] marshal usage ledger failed: %v", err)
 		return
 	}
 	tmp, err := os.CreateTemp(dir, ".usage-*.tmp")
 	if err != nil {
+		log.Printf("[usage] create temp file failed: %v", err)
 		return
 	}
 	tmpName := tmp.Name()
-	fail := func() {
+	fail := func(msg string, ferr error) {
+		log.Printf("[usage] %s: %v", msg, ferr)
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 	}
 	if _, err := tmp.Write(payload); err != nil {
-		fail()
+		fail("write temp file", err)
+		return
+	}
+	_ = tmp.Chmod(0o600)
+	// When the daemon runs elevated, hand the ledger to the real user via fchown(2)
+	// on the open descriptor before closing/renaming so symlinks can never be followed.
+	fchownToInvokingUser(tmp)
+	if err := tmp.Sync(); err != nil {
+		fail("sync temp file", err)
 		return
 	}
 	if err := tmp.Close(); err != nil {
+		log.Printf("[usage] close temp file: %v", err)
 		_ = os.Remove(tmpName)
 		return
 	}
-	_ = os.Chmod(tmpName, 0o600)
-	// When the daemon runs elevated, hand the ledger to the real user so the
-	// unprivileged daemon can read and update it during normal runs.
-	chownToInvokingUser(tmpName)
+	if bad, err := isSymlinkOrNonRegular(s.path); err != nil || bad {
+		log.Printf("[usage] refuse rename over non-regular/symlink path %s (err=%v)", s.path, err)
+		_ = os.Remove(tmpName)
+		return
+	}
 	if err := os.Rename(tmpName, s.path); err != nil {
+		log.Printf("[usage] rename temp file failed: %v", err)
 		_ = os.Remove(tmpName)
 		return
 	}
-	_ = os.Chmod(s.path, 0o600)
-	chownToInvokingUser(s.path)
-}
-
-// chownToInvokingUser best-effort chowns path to SUDO_USER when running as root.
-func chownToInvokingUser(path string) {
-	if os.Geteuid() != 0 {
-		return
-	}
-	sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER"))
-	if sudoUser == "" || sudoUser == "root" {
-		return
-	}
-	u, err := user.Lookup(sudoUser)
-	if err != nil || u == nil {
-		return
-	}
-	uid, err1 := strconv.Atoi(u.Uid)
-	gid, err2 := strconv.Atoi(u.Gid)
-	if err1 != nil || err2 != nil {
-		return
-	}
-	_ = os.Chown(path, uid, gid)
 }

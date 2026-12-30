@@ -20,6 +20,7 @@ type Server struct {
 	httpServer *http.Server
 	authToken  string
 	onShutdown func()
+	fileSem    chan struct{}
 }
 
 // NewServer constructs an HTTP control server bound to loopback (e.g. 127.0.0.1:47192).
@@ -29,6 +30,7 @@ func NewServer(addr string, svc *Service, authToken string, onShutdown func()) *
 		svc:        svc,
 		authToken:  strings.TrimSpace(authToken),
 		onShutdown: onShutdown,
+		fileSem:    make(chan struct{}, 2), // Cap concurrent heavy file transfers
 	}
 
 	mux := http.NewServeMux()
@@ -114,8 +116,8 @@ func (s *Server) withLocalSecurity(next http.Handler) http.Handler {
 			}
 		}
 
-		// 4. Enforce Content-Type on JSON POST endpoints to block simple-request CSRF.
-		if r.Method == http.MethodPost && r.URL.Path != "/api/files/upload" && r.ContentLength > 0 {
+		// 4. Enforce Content-Type on JSON POST endpoints (including chunked requests where ContentLength == -1).
+		if r.Method == http.MethodPost && r.URL.Path != "/api/files/upload" && r.ContentLength != 0 {
 			ct := r.Header.Get("Content-Type")
 			mediaType, _, err := mime.ParseMediaType(ct)
 			if err != nil || mediaType != "application/json" {
@@ -189,6 +191,10 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "GET required")
+		return
+	}
 	snap := s.svc.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
@@ -202,10 +208,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "GET required")
+		return
+	}
 	writeJSON(w, http.StatusOK, s.svc.Status())
 }
 
 func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "GET required")
+		return
+	}
 	refresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
 	writeJSON(w, http.StatusOK, map[string]any{
 		"devices": s.svc.Devices(refresh),
@@ -213,6 +227,10 @@ func (s *Server) handleDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "GET required")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"logs": s.svc.Logs(),
 	})
@@ -281,6 +299,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, http.StatusMethodNotAllowed, ErrCodeInvalidRequest, "GET required")
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeAPIError(w, http.StatusInternalServerError, ErrCodeOperationFailed, "streaming unsupported")
@@ -299,13 +321,26 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	done := s.svc.Done()
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-done:
 			return
-		case snap := <-ch:
+		case <-heartbeat.C:
+			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+			_ = rc.SetWriteDeadline(time.Time{})
+		case snap, ok := <-ch:
+			if !ok {
+				return
+			}
 			payload, err := json.Marshal(snap)
 			if err != nil {
 				continue

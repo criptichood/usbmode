@@ -16,6 +16,9 @@ func watchParentPID(ppid int, stopCh <-chan struct{}, onParentGone func()) {
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(ppid))
 	if err != nil {
+		// Parent already exited before watchParentPID started (e.g. during UAC); shut down
+		// cleanly instead of leaving an orphaned elevated daemon running indefinitely.
+		onParentGone()
 		return
 	}
 	defer windows.CloseHandle(h)

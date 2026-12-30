@@ -235,10 +235,9 @@ func (c *Client) HasActiveVPN(ctx context.Context, serial string) bool {
 	return strings.Contains(out, "tun0")
 }
 
-// WriteTempFileForRealUser creates a temp file, writes data, closes it, and only then
-// hands ownership to the unprivileged SUDO_USER that adb subprocesses run as when the
-// daemon is elevated. Chowning after the write closes the TOCTOU window where the
-// unprivileged user could modify the staged content before it is pushed.
+// WriteTempFileForRealUser creates a temp file, writes data, hands ownership via fchown(2)
+// on the open descriptor to the unprivileged SUDO_USER, and then closes it. Calling fchown
+// before close eliminates both the post-write and symlink-swap TOCTOU windows.
 func WriteTempFileForRealUser(pattern string, data []byte) (string, error) {
 	f, err := os.CreateTemp("", pattern)
 	if err != nil {
@@ -253,21 +252,20 @@ func WriteTempFileForRealUser(pattern string, data []byte) (string, error) {
 	if _, err := f.Write(data); err != nil {
 		return fail(err)
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(name)
-		return "", err
+	if err := chownFileToRealUser(f); err != nil {
+		return fail(err)
 	}
-	if err := chownToRealUser(name); err != nil {
+	if err := f.Close(); err != nil {
 		_ = os.Remove(name)
 		return "", err
 	}
 	return name, nil
 }
 
-// FinalizeTempFileForRealUser hands an already-written and closed temp file to the
-// invoking user so adb subprocesses can read it while the daemon runs elevated.
-func FinalizeTempFileForRealUser(path string) error {
-	return chownToRealUser(path)
+// FinalizeTempFileForRealUser hands an already-written open temp file to the invoking user
+// via fchown(2) before the caller closes it, preventing symlink-following chown TOCTOU.
+func FinalizeTempFileForRealUser(f *os.File) error {
+	return chownFileToRealUser(f)
 }
 
 // PushAgent uploads the static usbmode-agent binary to /data/local/tmp if missing or changed.

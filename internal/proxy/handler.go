@@ -439,6 +439,9 @@ func (h *Handler) handleHTTP(conn net.Conn, br *bufio.Reader) {
 	req.Header.Del("Proxy-Connection")
 	req.Header.Del("Proxy-Authenticate")
 	req.Header.Del("Proxy-Authorization")
+	// Clear the initial protocol-sniff read deadline before streaming req.Body so
+	// plain HTTP POST/PUT uploads taking >15s do not abort mid-transfer.
+	_ = conn.SetReadDeadline(time.Time{})
 	if err := req.Write(upstream); err != nil {
 		return
 	}

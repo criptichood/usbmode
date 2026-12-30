@@ -168,6 +168,9 @@ func ValidateLocalHostPath(raw string) (string, error) {
 	if isForbiddenSystemPath(resolved) || isForbiddenSystemPath(cleaned) {
 		return "", fmt.Errorf("access to protected system path %q is forbidden", cleaned)
 	}
+	if err := validatePlatformLocalHostPath(trimmed, cleaned, resolved); err != nil {
+		return "", err
+	}
 	return cleaned, nil
 }
 
@@ -258,7 +261,7 @@ func (c *Client) ListFiles(ctx context.Context, serial, remoteDir string) (strin
 	}
 
 	cmdStr := fmt.Sprintf(
-		"cd %s && find . -maxdepth 1 -mindepth 1 -exec stat -c '%%F|%%s|%%Y|%%n' {} + 2>/dev/null || true",
+		"cd %s && (find . -maxdepth 1 -mindepth 1 -exec stat -c '%%F|%%s|%%Y|%%n' {} + 2>/dev/null || true)",
 		shellSingleQuote(cleanDir),
 	)
 	out, err := c.runDevice(ctx, serial, "shell", cmdStr)
