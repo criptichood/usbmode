@@ -13,8 +13,11 @@ use tauri::{
     AppHandle, Manager, State,
 };
 
+mod clipboard;
+
 const DAEMON_ADDR: &str = "127.0.0.1:47192";
 const MIRROR_ADDR: &str = "127.0.0.1:47193";
+const TUN_HELPER_ADDR: &str = "127.0.0.1:47194";
 const TRAY_ID: &str = "usbmode-tray";
 
 // Serializes daemon lifecycle commands so the startup thread, React StrictMode
@@ -33,6 +36,7 @@ struct DaemonSession {
     token_path: PathBuf,
     log_path: PathBuf,
     mirror_log_path: PathBuf,
+    tun_helper_log_path: PathBuf,
     usage_path: PathBuf,
 }
 
@@ -268,6 +272,7 @@ fn init_daemon_session(app: &AppHandle) -> Result<DaemonSession, String> {
     let token_path = runtime_dir.join("daemon.token");
     let log_path = runtime_dir.join("daemon.log");
     let mirror_log_path = runtime_dir.join("mirror-helper.log");
+    let tun_helper_log_path = runtime_dir.join("tun-helper.log");
     let data_dir = app
         .path()
         .app_data_dir()
@@ -296,6 +301,7 @@ fn init_daemon_session(app: &AppHandle) -> Result<DaemonSession, String> {
         token_path,
         log_path,
         mirror_log_path,
+        tun_helper_log_path,
         usage_path,
     })
 }
@@ -418,6 +424,7 @@ fn request_daemon_disconnect(token: &str) {
 
 fn request_daemon_shutdown(token: &str) {
     post_daemon_endpoint("/api/disconnect", token);
+    post_loopback_endpoint(TUN_HELPER_ADDR, "/api/tun/shutdown", token);
     post_loopback_endpoint(MIRROR_ADDR, "/api/mirror/shutdown", token);
     std::thread::sleep(Duration::from_millis(120));
     post_daemon_endpoint("/api/shutdown", token);
@@ -501,6 +508,92 @@ fn find_mirror_helper_binary(app: &AppHandle) -> Result<PathBuf, String> {
         "Could not locate bundled `{}`. Rebuild with `make all`.",
         binary_name
     ))
+}
+
+fn find_tun_helper_binary(app: &AppHandle) -> Result<PathBuf, String> {
+    let binary_name = if cfg!(target_os = "windows") {
+        "usbmode-tun-helper.exe"
+    } else {
+        "usbmode-tun-helper"
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(binary_name));
+            candidates.push(dir.join("../Resources").join(binary_name));
+        }
+    }
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join(binary_name));
+        candidates.push(res_dir.join("bin").join(binary_name));
+    }
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("bin").join(binary_name));
+            candidates.push(cwd.join("../../bin").join(binary_name));
+            candidates.push(cwd.join("../../../bin").join(binary_name));
+        }
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        candidates.push(manifest_dir.join("../../../bin").join(binary_name));
+    }
+    for path in candidates {
+        if path.is_file() {
+            return path.canonicalize().map_err(|e| e.to_string());
+        }
+    }
+    Err(format!(
+        "Could not locate bundled `{}`. Rebuild with `make all`.",
+        binary_name
+    ))
+}
+
+fn loopback_endpoint_is_authenticated(addr: &str, path: &str, token: &str) -> bool {
+    let Ok(socket_addr) = addr.parse() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&socket_addr, Duration::from_millis(250))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        path, addr, token
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 128];
+    let n = stream.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+}
+
+fn tun_helper_is_authenticated(token: &str) -> bool {
+    loopback_endpoint_is_authenticated(TUN_HELPER_ADDR, "/api/tun/health", token)
+}
+
+fn loopback_tcp_open(addr: &str) -> bool {
+    addr.parse()
+        .ok()
+        .and_then(|a| TcpStream::connect_timeout(&a, Duration::from_millis(250)).ok())
+        .is_some()
+}
+
+fn wait_for_tun_helper_auth(token: &str, timeout_ms: u64) -> bool {
+    let steps = timeout_ms / 120;
+    for _ in 0..steps {
+        if tun_helper_is_authenticated(token) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    tun_helper_is_authenticated(token)
 }
 
 fn start_mirror_helper_locked(app: &AppHandle, session: &DaemonSession) -> Result<String, String> {
@@ -734,161 +827,63 @@ async fn copy_png_to_clipboard(png_base64: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn write_clipboard_text(text: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
-        {
-            let mut child = Command::new("/usr/bin/pbcopy")
-                .stdin(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("Failed to start pbcopy: {}", e))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(text.as_bytes())
-                    .map_err(|e| format!("Failed to write clipboard: {}", e))?;
-            }
-            let status = child.wait().map_err(|e| format!("pbcopy failed: {}", e))?;
-            if !status.success() {
-                return Err("macOS clipboard write failed".into());
-            }
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let wl = Command::new("wl-copy")
-                .stdin(Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(text.as_bytes());
-                    }
-                    child.wait()
-                })
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if wl {
-                return Ok(());
-            }
-            let xclip = Command::new("xclip")
-                .args(["-selection", "clipboard"])
-                .stdin(Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(text.as_bytes());
-                    }
-                    child.wait()
-                })
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if xclip {
-                return Ok(());
-            }
-            return Err("Install wl-clipboard or xclip to sync clipboard text".into());
-        }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let tmp = std::env::temp_dir().join(format!(
-                "usbmode-clipboard-{}-{}.txt",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            fs::write(&tmp, text.as_bytes())
-                .map_err(|e| format!("Failed to stage clipboard text: {}", e))?;
-            let escaped = escape_ps_single_quoted(&tmp.to_string_lossy())?;
-            let script = format!(
-                "Set-Clipboard -Value ([System.IO.File]::ReadAllText('{}', [System.Text.Encoding]::UTF8))",
-                escaped
-            );
-            let encoded = encode_powershell_utf16le_base64(&script);
-            let status = Command::new("powershell.exe")
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|e| format!("Failed to write clipboard on Windows: {}", e))?;
-            let _ = fs::remove_file(&tmp);
-            if !status.success() {
-                return Err("Windows clipboard write failed".into());
-            }
-            return Ok(());
-        }
-        #[allow(unreachable_code)]
-        Err("Native clipboard text sync is not supported on this OS".into())
-    })
-    .await
-    .map_err(|e| format!("Clipboard task failed: {}", e))?
+    clipboard::write_clipboard_text(text).await
 }
 
 #[tauri::command]
 async fn read_clipboard_text() -> Result<String, String> {
+    clipboard::read_clipboard_text().await
+}
+
+#[derive(serde::Serialize)]
+struct CameraCaptureDirs {
+    photos: String,
+    videos: String,
+}
+
+#[tauri::command]
+fn default_camera_capture_dirs(app: AppHandle) -> Result<CameraCaptureDirs, String> {
+    let path_resolver = app.path();
+    let home = path_resolver
+        .home_dir()
+        .map_err(|e| format!("Failed to resolve home directory: {}", e))?;
+    let pictures = path_resolver
+        .picture_dir()
+        .unwrap_or_else(|_| home.join("Pictures"));
+    let videos = path_resolver.video_dir().unwrap_or_else(|_| {
+        if cfg!(target_os = "macos") {
+            home.join("Movies")
+        } else {
+            home.join("Videos")
+        }
+    });
+    let photos_dir = pictures.join("USBMode Camera");
+    let videos_dir = videos.join("USBMode Camera");
+    fs::create_dir_all(&photos_dir).map_err(|e| format!("Failed to create photo folder: {}", e))?;
+    fs::create_dir_all(&videos_dir).map_err(|e| format!("Failed to create video folder: {}", e))?;
+    Ok(CameraCaptureDirs {
+        photos: photos_dir.to_string_lossy().to_string(),
+        videos: videos_dir.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+async fn save_capture_file(path: String, base64_data: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "macos")]
-        {
-            let out = Command::new("/usr/bin/pbpaste")
-                .output()
-                .map_err(|e| format!("Failed to run pbpaste: {}", e))?;
-            if !out.status.success() {
-                return Err("macOS clipboard read failed".into());
-            }
-            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        let bytes = decode_base64_std(&base64_data)?;
+        if path.trim().is_empty() {
+            return Err("Capture path is empty".into());
         }
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(out) = Command::new("wl-paste").args(["--no-newline"]).output() {
-                if out.status.success() {
-                    return Ok(String::from_utf8_lossy(&out.stdout).to_string());
-                }
-            }
-            if let Ok(out) = Command::new("xclip")
-                .args(["-selection", "clipboard", "-o"])
-                .output()
-            {
-                if out.status.success() {
-                    return Ok(String::from_utf8_lossy(&out.stdout).to_string());
-                }
-            }
-            return Err("Install wl-clipboard or xclip to read clipboard text".into());
+        let target = PathBuf::from(path.trim());
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create capture folder: {}", e))?;
         }
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            let tmp = std::env::temp_dir().join(format!(
-                "usbmode-clipboard-read-{}-{}.txt",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            let escaped = escape_ps_single_quoted(&tmp.to_string_lossy())?;
-            let script = format!(
-                "[System.IO.File]::WriteAllText('{}', [string](Get-Clipboard -Raw), [System.Text.Encoding]::UTF8)",
-                escaped
-            );
-            let encoded = encode_powershell_utf16le_base64(&script);
-            let status = Command::new("powershell.exe")
-                .args(["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .map_err(|e| format!("Failed to read clipboard on Windows: {}", e))?;
-            let result = if status.success() {
-                fs::read_to_string(&tmp).map_err(|e| format!("Failed to read clipboard temp file: {}", e))
-            } else {
-                Err("Windows clipboard read failed".into())
-            };
-            let _ = fs::remove_file(&tmp);
-            return result;
-        }
-        #[allow(unreachable_code)]
-        Err("Native clipboard text sync is not supported on this OS".into())
+        fs::write(&target, &bytes).map_err(|e| format!("Failed to save capture: {}", e))?;
+        Ok(target.to_string_lossy().to_string())
     })
     .await
-    .map_err(|e| format!("Clipboard task failed: {}", e))?
+    .map_err(|e| format!("Save capture task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -938,6 +933,14 @@ fn wait_for_daemon_down(timeout_ms: u64) -> bool {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const UNIX_KILL_DAEMON_BY_PORT: &str = r#"for p in $(lsof -nP -t -iTCP:47192 -sTCP:LISTEN 2>/dev/null || true); do c=$(ps -p "$p" -o comm= 2>/dev/null || true); case "$c" in *usbmode-daemon*) kill -TERM "$p" 2>/dev/null || true;; esac; done; sleep 0.4; for p in $(lsof -nP -t -iTCP:47192 -sTCP:LISTEN 2>/dev/null || true); do c=$(ps -p "$p" -o comm= 2>/dev/null || true); case "$c" in *usbmode-daemon*) kill -KILL "$p" 2>/dev/null || true;; esac; done; sleep 0.1;"#;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const UNIX_KILL_TUN_HELPER_BY_PORT: &str = r#"for p in $(lsof -nP -t -iTCP:47194 -sTCP:LISTEN 2>/dev/null || true); do c=$(ps -p "$p" -o comm= 2>/dev/null || true); case "$c" in *usbmode-tun-helper*) kill -TERM "$p" 2>/dev/null || true;; esac; done; sleep 0.3; for p in $(lsof -nP -t -iTCP:47194 -sTCP:LISTEN 2>/dev/null || true); do c=$(ps -p "$p" -o comm= 2>/dev/null || true); case "$c" in *usbmode-tun-helper*) kill -KILL "$p" 2>/dev/null || true;; esac; done; sleep 0.1;"#;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_kill_tun_helper_script() -> &'static str {
+    "$pids = @(Get-NetTCPConnection -LocalPort 47194 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique); foreach ($p in $pids) { $proc = Get-Process -Id $p -ErrorAction SilentlyContinue; if ($proc -and $proc.ProcessName -eq 'usbmode-tun-helper') { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } }"
+}
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn windows_kill_daemon_script() -> &'static str {
@@ -1052,6 +1055,8 @@ fn start_user_daemon(app: &AppHandle, session: &DaemonSession) -> Result<String,
         .arg(&session.log_path)
         .arg("--usage-file")
         .arg(&session.usage_path)
+        .arg("--tun-helper-addr")
+        .arg(TUN_HELPER_ADDR)
         .arg("--parent-pid")
         .arg(&parent_pid)
         .stdin(Stdio::null())
@@ -1116,11 +1121,22 @@ fn reset_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Strin
         request_daemon_shutdown(&session.token);
         let _ = wait_for_daemon_down(2000);
     }
+    if loopback_tcp_open(TUN_HELPER_ADDR) {
+        post_loopback_endpoint(TUN_HELPER_ADDR, "/api/tun/stop", &session.token);
+        post_loopback_endpoint(TUN_HELPER_ADDR, "/api/tun/shutdown", &session.token);
+        for _ in 0..12 {
+            if !loopback_tcp_open(TUN_HELPER_ADDR) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
     if daemon_tcp_open() {
         terminate_stale_user_daemon();
         let _ = wait_for_daemon_down(1500);
     }
     if daemon_tcp_open() {
+        // Legacy elevated all-in-one daemon from older builds: stop it via elevation.
         terminate_elevated_stale_daemon()?;
         if !wait_for_daemon_down(3000) {
             return Err(
@@ -1174,7 +1190,7 @@ fn build_macos_applescript_shell_command(shell_cmd: &str) -> Result<String, Stri
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn encode_powershell_utf16le_base64(script: &str) -> String {
+pub(crate) fn encode_powershell_utf16le_base64(script: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bytes = Vec::with_capacity(script.len() * 2);
     for unit in script.encode_utf16() {
@@ -1203,7 +1219,7 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn escape_ps_single_quoted(s: &str) -> Result<String, String> {
+pub(crate) fn escape_ps_single_quoted(s: &str) -> Result<String, String> {
     if s.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
         return Err("Refusing path containing control characters for elevation".into());
     }
@@ -1232,20 +1248,40 @@ fn build_windows_elevate_ps_command(
     Ok(build_windows_elevated_encoded_command(&inner_script))
 }
 
-fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<String, String> {
-    let bin = find_daemon_binary(app)?;
-    let bin_str = bin.to_string_lossy().to_string();
-    let token_path_str = session.token_path.to_string_lossy().to_string();
-    let log_path_str = session.log_path.to_string_lossy().to_string();
-    let usage_path_str = session.usage_path.to_string_lossy().to_string();
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_elevate_tun_helper_ps_command(
+    bin: &str,
+    addr: &str,
+    token_path: &str,
+    log_path: &str,
+    parent_pid: &str,
+) -> Result<String, String> {
+    let inner_script = format!(
+        "{} Start-Sleep -Milliseconds 200; Start-Process -FilePath '{}' -ArgumentList '--addr','{}','--token-file','{}','--log-file','{}','--parent-pid','{}' -WindowStyle Hidden",
+        windows_kill_tun_helper_script(),
+        escape_ps_single_quoted(bin)?,
+        escape_ps_single_quoted(addr)?,
+        escape_ps_single_quoted(token_path)?,
+        escape_ps_single_quoted(log_path)?,
+        escape_ps_single_quoted(parent_pid)?,
+    );
+    Ok(build_windows_elevated_encoded_command(&inner_script))
+}
 
-    if daemon_is_authenticated(&session.token) {
-        request_daemon_shutdown(&session.token);
-        let _ = wait_for_daemon_down(2500);
+fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<String, String> {
+    // Privilege split: the unprivileged daemon stays on 47192 serving files/usage/logs;
+    // only the narrow usbmode-tun-helper sidecar is elevated and bound to 47194.
+    if let Err(err) = start_user_daemon(app, session) {
+        if !daemon_is_authenticated(&session.token) {
+            return Err(err);
+        }
     }
 
-    // Remove previous log file safely (unprivileged) before daemon opens it with O_NOFOLLOW.
-    let _ = fs::remove_file(&session.log_path);
+    let helper_bin = find_tun_helper_binary(app)?;
+    let bin_str = helper_bin.to_string_lossy().to_string();
+    let token_path_str = session.token_path.to_string_lossy().to_string();
+    let log_path_str = session.tun_helper_log_path.to_string_lossy().to_string();
+    let _ = fs::remove_file(&session.tun_helper_log_path);
     let parent_pid = std::process::id().to_string();
 
     #[cfg(target_os = "macos")]
@@ -1254,24 +1290,17 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
         let escaped_bin = bin_str.replace('\'', "'\\''");
         let escaped_tok = token_path_str.replace('\'', "'\\''");
         let escaped_log = log_path_str.replace('\'', "'\\''");
-        let escaped_usage = usage_path_str.replace('\'', "'\\''");
-        // Apple TN2065: detach background daemon without `nohup` and without redirecting root
-        // stdout/stderr into world-writable /tmp (daemon opens --log-file with O_NOFOLLOW 0600).
-        // Also cleanly terminate any older stuck elevated usbmode-daemon before binding :47192.
         let shell_cmd = format!(
-            "{} SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --usage-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
-            UNIX_KILL_DAEMON_BY_PORT, user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, escaped_usage, parent_pid
+            "{} SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
+            UNIX_KILL_TUN_HELPER_BY_PORT, user, escaped_bin, TUN_HELPER_ADDR, escaped_tok, escaped_log, parent_pid
         );
         let applescript = build_macos_applescript_shell_command(&shell_cmd)?;
-
         let status = Command::new("/usr/bin/osascript")
             .arg("-e")
             .arg(&applescript)
             .status()
             .map_err(|e| format!("Failed to invoke macOS admin prompt: {}", e))?;
-
         if !status.success() {
-            let _ = start_user_daemon(app, session);
             return Err("Administrator authorization was cancelled.".into());
         }
     }
@@ -1282,10 +1311,9 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
         let escaped_bin = bin_str.replace('\'', "'\\''");
         let escaped_tok = token_path_str.replace('\'', "'\\''");
         let escaped_log = log_path_str.replace('\'', "'\\''");
-        let escaped_usage = usage_path_str.replace('\'', "'\\''");
         let shell_cmd = format!(
-            "{} SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --usage-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
-            UNIX_KILL_DAEMON_BY_PORT, user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, escaped_usage, parent_pid
+            "{} SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
+            UNIX_KILL_TUN_HELPER_BY_PORT, user, escaped_bin, TUN_HELPER_ADDR, escaped_tok, escaped_log, parent_pid
         );
         let status = Command::new("/usr/bin/pkexec")
             .arg("/bin/sh")
@@ -1293,9 +1321,7 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
             .arg(&shell_cmd)
             .status()
             .map_err(|e| format!("Failed to invoke pkexec: {}", e))?;
-
         if !status.success() {
-            let _ = start_user_daemon(app, session);
             return Err("Administrator authorization was cancelled.".into());
         }
     }
@@ -1304,13 +1330,11 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let ps_cmd = build_windows_elevate_ps_command(
+        let ps_cmd = build_windows_elevate_tun_helper_ps_command(
             &bin_str,
-            DAEMON_ADDR,
+            TUN_HELPER_ADDR,
             &token_path_str,
             &log_path_str,
-            &usage_path_str,
             &parent_pid,
         )?;
         let status = Command::new("powershell.exe")
@@ -1318,9 +1342,7 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .map_err(|e| format!("Failed to invoke Windows UAC prompt: {}", e))?;
-
         if !status.success() {
-            let _ = start_user_daemon(app, session);
             return Err("Administrator authorization (UAC) was cancelled.".into());
         }
     }
@@ -1330,20 +1352,19 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
         return Err("Automatic elevation is not supported on this OS.".into());
     }
 
-    if wait_for_daemon_auth(&session.token, 6000) {
+    if wait_for_tun_helper_auth(&session.token, 6000) {
         Ok("elevated".into())
     } else {
-        let log_tail = fs::read_to_string(&session.log_path)
+        let log_tail = fs::read_to_string(&session.tun_helper_log_path)
             .unwrap_or_default()
             .trim()
             .to_string();
-        // Recover user-level daemon so UI stays responsive
         let _ = start_user_daemon(app, session);
         if log_tail.is_empty() {
-            Err("Elevated usbmode-daemon failed to start (ensure wintun.dll is present on Windows or check the daemon log)".into())
+            Err("Privileged TUN helper failed to start (ensure wintun.dll is present on Windows or check the tun-helper log)".into())
         } else {
             Err(format!(
-                "Elevated usbmode-daemon failed to start: {}",
+                "Privileged TUN helper failed to start: {}",
                 log_tail
             ))
         }
@@ -1432,6 +1453,41 @@ fn validate_windows_reveal_path(canon_str: &str) -> Result<String, String> {
         return Err("Refusing to open network UNC path.".into());
     }
     Ok(clean.to_string())
+}
+
+#[tauri::command]
+fn open_local_folder(path: String) -> Result<(), String> {
+    let canonical = fs::canonicalize(path.trim())
+        .map_err(|_| "Folder does not exist on this computer.".to_string())?;
+    if !canonical.is_dir() {
+        return Err("Path is not a folder.".into());
+    }
+    let canon_str = canonical.to_string_lossy().to_string();
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg("--")
+            .arg(&canon_str)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder in Finder: {}", e))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&canon_str)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder: {}", e))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let clean = validate_windows_reveal_path(&canon_str)?;
+        Command::new("explorer.exe")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder in Explorer: {}", e))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1591,13 +1647,16 @@ pub fn run() {
             write_clipboard_text,
             read_clipboard_text,
             save_png_bytes,
+            default_camera_capture_dirs,
+            save_capture_file,
             close_mirror_window,
             reset_daemon,
             elevate_daemon,
             set_tray_title,
             pick_folder,
             pick_save_file,
-            reveal_in_finder
+            reveal_in_finder,
+            open_local_folder
         ])
         .build(tauri::generate_context!())
         .expect("error while building USBMode desktop application")

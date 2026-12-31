@@ -13,6 +13,7 @@ import (
 	"net"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,25 +46,29 @@ type StartConfig struct {
 
 // Status describes the current mirroring state exposed to the UI.
 type Status struct {
-	Running       bool   `json:"running"`
-	Serial        string `json:"serial,omitempty"`
-	DeviceName    string `json:"device_name,omitempty"`
-	Width         uint32 `json:"width,omitempty"`
-	Height        uint32 `json:"height,omitempty"`
-	MaxSize       int    `json:"max_size,omitempty"`
-	MaxFPS        int    `json:"max_fps,omitempty"`
-	BitRate       int    `json:"bit_rate,omitempty"`
-	StayAwake     bool   `json:"stay_awake"`
-	ShowTouches   bool   `json:"show_touches"`
-	Audio         bool   `json:"audio,omitempty"`
-	ClipboardSync bool   `json:"clipboard_sync,omitempty"`
-	VideoSource   string `json:"video_source,omitempty"`
-	CameraID      string `json:"camera_id,omitempty"`
-	CameraFacing  string `json:"camera_facing,omitempty"`
-	CameraSize    string `json:"camera_size,omitempty"`
-	CameraFPS     int    `json:"camera_fps,omitempty"`
-	Error         string `json:"error,omitempty"`
-	Warning       string `json:"warning,omitempty"`
+	Running       bool             `json:"running"`
+	Serial        string           `json:"serial,omitempty"`
+	DeviceName    string           `json:"device_name,omitempty"`
+	Width         uint32           `json:"width,omitempty"`
+	Height        uint32           `json:"height,omitempty"`
+	MaxSize       int              `json:"max_size,omitempty"`
+	MaxFPS        int              `json:"max_fps,omitempty"`
+	BitRate       int              `json:"bit_rate,omitempty"`
+	StayAwake     bool             `json:"stay_awake"`
+	ShowTouches   bool             `json:"show_touches"`
+	Audio         bool             `json:"audio,omitempty"`
+	ClipboardSync bool             `json:"clipboard_sync,omitempty"`
+	VideoSource   string           `json:"video_source,omitempty"`
+	CameraID      string           `json:"camera_id,omitempty"`
+	CameraFacing  string           `json:"camera_facing,omitempty"`
+	CameraSize    string           `json:"camera_size,omitempty"`
+	CameraFPS     int              `json:"camera_fps,omitempty"`
+	Recording     bool             `json:"recording,omitempty"`
+	RecordingPath string           `json:"recording_path,omitempty"`
+	RecordingAt   int64            `json:"recording_started_at,omitempty"`
+	LastRecording *RecordingResult `json:"last_recording,omitempty"`
+	Error         string           `json:"error,omitempty"`
+	Warning       string           `json:"warning,omitempty"`
 }
 
 // AppInfo describes an installed launchable Android app for the quick launcher.
@@ -75,11 +80,13 @@ type AppInfo struct {
 
 // CameraInfo describes an Android camera lens and its supported capture sizes.
 type CameraInfo struct {
-	ID     string   `json:"id"`
-	Facing string   `json:"facing"`
-	Active string   `json:"active,omitempty"`
-	FPS    string   `json:"fps,omitempty"`
-	Sizes  []string `json:"sizes,omitempty"`
+	ID      string   `json:"id"`
+	Facing  string   `json:"facing"`
+	Active  string   `json:"active,omitempty"`
+	FPS     string   `json:"fps,omitempty"`
+	ZoomMin float64  `json:"zoom_min,omitempty"`
+	ZoomMax float64  `json:"zoom_max,omitempty"`
+	Sizes   []string `json:"sizes,omitempty"`
 }
 
 // ReversePort describes an active `adb reverse tcp:<port> tcp:<port>` mapping.
@@ -112,12 +119,24 @@ type activeSession struct {
 	ctrlMu        sync.Mutex
 	cancel        context.CancelFunc
 
-	frameMu     sync.RWMutex
-	width       uint32
-	height      uint32
-	lastSession []byte
-	lastConfig  []byte
-	lastKey     []byte
+	frameMu        sync.RWMutex
+	width          uint32
+	height         uint32
+	lastSession    []byte
+	lastConfig     []byte
+	lastKey        []byte
+	lastConfigData []byte
+	lastKeyData    []byte
+	lastKeyPTS     uint64
+	lastKeyWall    time.Time
+
+	recMu       sync.Mutex
+	recorder    *mp4Recorder
+	recordPath  string
+	recordStart int64
+	recordEnded bool
+	recordLast  *RecordingResult
+	recordErr   error
 }
 
 func (s *activeSession) close() {
@@ -147,12 +166,13 @@ type subscriber struct {
 type Manager struct {
 	adbPath string
 
-	mu        sync.Mutex
-	seq       uint64
-	session   *activeSession
-	lastError string
-	lastWarn  string
-	closed    bool
+	mu            sync.Mutex
+	seq           uint64
+	session       *activeSession
+	lastError     string
+	lastWarn      string
+	closed        bool
+	lastRecording *RecordingResult
 
 	subMu       sync.Mutex
 	subscribers map[*subscriber]struct{}
@@ -186,15 +206,21 @@ func (m *Manager) Status() Status {
 	defer m.mu.Unlock()
 	if m.session == nil {
 		return Status{
-			Running: false,
-			Error:   m.lastError,
-			Warning: m.lastWarn,
+			Running:       false,
+			LastRecording: m.lastRecording,
+			Error:         m.lastError,
+			Warning:       m.lastWarn,
 		}
 	}
 	s := m.session
 	s.frameMu.RLock()
 	w, h := s.width, s.height
 	s.frameMu.RUnlock()
+	s.recMu.Lock()
+	rec := s.recorder
+	recordPath := s.recordPath
+	recordStart := s.recordStart
+	s.recMu.Unlock()
 	return Status{
 		Running:       true,
 		Serial:        s.serial,
@@ -213,6 +239,10 @@ func (m *Manager) Status() Status {
 		CameraFacing:  s.cameraFacing,
 		CameraSize:    s.cameraSize,
 		CameraFPS:     s.cameraFPS,
+		Recording:     rec != nil,
+		RecordingPath: recordPath,
+		RecordingAt:   recordStart,
+		LastRecording: m.lastRecording,
 		Error:         m.lastError,
 		Warning:       m.lastWarn,
 	}
@@ -318,10 +348,6 @@ func (m *Manager) Start(ctx context.Context, cfg StartConfig) (Status, error) {
 	if videoSource != "display" && videoSource != "camera" {
 		return m.Status(), fmt.Errorf("unsupported video_source %q", cfg.VideoSource)
 	}
-	if videoSource == "camera" {
-		// Camera capture has no display audio stream.
-		audioEnabled = false
-	}
 
 	socketName := "scrcpy_" + scid
 	localPort, err := client.ForwardAbstract(ctx, targetSerial, socketName)
@@ -333,7 +359,12 @@ func (m *Manager) Start(ctx context.Context, cfg StartConfig) (Status, error) {
 	sessCtx, sessCancel := context.WithCancel(context.Background())
 	audioArgs := "audio=false"
 	if audioEnabled {
-		audioArgs = "audio=true audio_codec=raw audio_source=output"
+		audioSource := "output"
+		if videoSource == "camera" {
+			// Camera mirroring records the phone microphone tuned for camcorder audio.
+			audioSource = "mic-camcorder"
+		}
+		audioArgs = "audio=true audio_codec=raw audio_source=" + audioSource
 	}
 	cameraArgs := ""
 	if videoSource == "camera" {
@@ -634,6 +665,11 @@ func (m *Manager) readAudioLoop(sess *activeSession) {
 		if len(pcm) == 0 {
 			continue
 		}
+		sess.recMu.Lock()
+		if rec := sess.recorder; rec != nil {
+			rec.WriteAudio(pcm)
+		}
+		sess.recMu.Unlock()
 		m.broadcastAudio(mirrorproto.EncodeWSAudioFrame(pcm))
 	}
 }
@@ -679,7 +715,26 @@ func (m *Manager) watchServerOutput(seq uint64, r io.Reader) {
 func (m *Manager) readVideoLoop(sess *activeSession) {
 	defer func() {
 		sess.close()
+		var result *RecordingResult
+		var recErr error
+		sess.recMu.Lock()
+		sess.recordEnded = true
+		if rec := sess.recorder; rec != nil {
+			sess.recorder = nil
+			sess.recordPath = ""
+			sess.recordStart = 0
+			result, recErr = rec.Stop()
+			sess.recordLast = result
+			sess.recordErr = recErr
+		}
+		sess.recMu.Unlock()
 		m.mu.Lock()
+		if result != nil {
+			m.lastRecording = result
+		}
+		if recErr != nil {
+			m.lastWarn = "Recording could not be finalized: " + recErr.Error()
+		}
 		if m.session == sess {
 			m.session = nil
 		}
@@ -708,10 +763,28 @@ func (m *Manager) readVideoLoop(sess *activeSession) {
 			sess.lastSession = frame
 		case mirrorproto.PacketKindConfig:
 			sess.lastConfig = frame
+			sess.lastConfigData = append([]byte(nil), pkt.Data...)
 		case mirrorproto.PacketKindKeyFrame:
 			sess.lastKey = frame
+			sess.lastKeyData = append([]byte(nil), pkt.Data...)
+			sess.lastKeyPTS = pkt.PTSUs
 		}
 		sess.frameMu.Unlock()
+
+		if pkt.Kind == mirrorproto.PacketKindConfig || pkt.Kind == mirrorproto.PacketKindKeyFrame || pkt.Kind == mirrorproto.PacketKindDelta {
+			sess.recMu.Lock()
+			if rec := sess.recorder; rec != nil {
+				kind := byte(4)
+				switch pkt.Kind {
+				case mirrorproto.PacketKindConfig:
+					kind = 2
+				case mirrorproto.PacketKindKeyFrame:
+					kind = 3
+				}
+				rec.WritePacket(kind, pkt.PTSUs, pkt.Data)
+			}
+			sess.recMu.Unlock()
+		}
 
 		m.broadcastFrame(frame, pkt.Kind != mirrorproto.PacketKindDelta)
 	}
@@ -804,6 +877,122 @@ func (m *Manager) SendControl(msg []byte) error {
 	_, err := sess.controlConn.Write(msg)
 	_ = sess.controlConn.SetWriteDeadline(time.Time{})
 	return err
+}
+
+// StartRecording begins muxing the active session's H.264 stream into an MP4 file.
+func (m *Manager) StartRecording(targetPath string) (Status, error) {
+	m.mu.Lock()
+	sess := m.session
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return m.Status(), errors.New("mirror service is shutting down")
+	}
+	if sess == nil {
+		return m.Status(), errors.New("no active camera or mirror session to record")
+	}
+
+	sess.recMu.Lock()
+	if sess.recordEnded {
+		sess.recMu.Unlock()
+		return m.Status(), errors.New("camera session is closing")
+	}
+	if sess.recorder != nil {
+		sess.recMu.Unlock()
+		return m.Status(), errors.New("a recording is already in progress")
+	}
+	sess.recMu.Unlock()
+
+	sess.frameMu.RLock()
+	width, height := int(sess.width), int(sess.height)
+	configData := append([]byte(nil), sess.lastConfigData...)
+	keyData := append([]byte(nil), sess.lastKeyData...)
+	keyPTS := sess.lastKeyPTS
+	keyWall := sess.lastKeyWall
+	sess.frameMu.RUnlock()
+
+	rec, err := newMP4Recorder(targetPath, width, height, configData)
+	if err != nil {
+		return m.Status(), err
+	}
+	sess.recMu.Lock()
+	if sess.recordEnded || sess.recorder != nil {
+		sess.recMu.Unlock()
+		rec.Abort()
+		if sess.recordEnded {
+			return m.Status(), errors.New("camera session is closing")
+		}
+		return m.Status(), errors.New("a recording is already in progress")
+	}
+	if len(keyData) > 0 {
+		rec.SeedKeyframe(keyPTS, keyData)
+		if !keyWall.IsZero() {
+			// The seeded keyframe predates "now" by up to ~1s; pad audio with
+			// silence for that gap so the microphone stays in sync with video.
+			rec.SetAudioDelay(time.Since(keyWall))
+		}
+	}
+	sess.recorder = rec
+	sess.recordPath = rec.targetPath
+	sess.recordStart = time.Now().UnixMilli()
+	sess.recMu.Unlock()
+	return m.Status(), nil
+}
+
+// StopRecording finalizes the current recording and returns the saved MP4 details.
+func (m *Manager) StopRecording() (Status, *RecordingResult, error) {
+	m.mu.Lock()
+	sess := m.session
+	m.mu.Unlock()
+	if sess == nil {
+		if m.lastRecording != nil {
+			return m.Status(), m.lastRecording, nil
+		}
+		return m.Status(), nil, errors.New("no active recording")
+	}
+
+	sess.recMu.Lock()
+	rec := sess.recorder
+	last := sess.recordLast
+	if rec != nil {
+		sess.recorder = nil
+		sess.recordPath = ""
+		sess.recordStart = 0
+	}
+	sess.recMu.Unlock()
+
+	if rec == nil {
+		if last != nil {
+			return m.Status(), last, nil
+		}
+		if m.lastRecording != nil {
+			return m.Status(), m.lastRecording, nil
+		}
+		return m.Status(), nil, errors.New("no active recording")
+	}
+
+	result, err := rec.Stop()
+	if err != nil {
+		return m.Status(), nil, err
+	}
+	sess.recMu.Lock()
+	sess.recordLast = result
+	sess.recMu.Unlock()
+	m.mu.Lock()
+	m.lastRecording = result
+	m.mu.Unlock()
+	return m.Status(), result, nil
+}
+
+// LastRecording returns the most recently finalized recording, if any.
+func (m *Manager) LastRecording() *RecordingResult {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.lastRecording == nil {
+		return nil
+	}
+	copy := *m.lastRecording
+	return &copy
 }
 
 // Stop tears down any active mirroring session.
@@ -995,6 +1184,20 @@ func parseCameraList(raw string) []CameraInfo {
 				for _, f := range fields[2:] {
 					if strings.HasPrefix(f, "fps=") {
 						cam.FPS = strings.TrimPrefix(f, "fps=")
+					}
+					if strings.HasPrefix(f, "zoom-range=") {
+						zr := strings.TrimPrefix(f, "zoom-range=")
+						zr = strings.TrimPrefix(zr, "[")
+						zr = strings.TrimSuffix(zr, "]")
+						parts := strings.Split(zr, ",")
+						if len(parts) == 2 {
+							if v, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64); err == nil {
+								cam.ZoomMin = v
+							}
+							if v, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil {
+								cam.ZoomMax = v
+							}
+						}
 					}
 				}
 			}

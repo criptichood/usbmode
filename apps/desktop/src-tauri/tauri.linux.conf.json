@@ -2,7 +2,8 @@
   "bundle": {
     "resources": {
       "../../../bin/usbmode-daemon": "usbmode-daemon",
-      "../../../bin/usbmode-mirror-helper": "usbmode-mirror-helper"
+      "../../../bin/usbmode-mirror-helper": "usbmode-mirror-helper",
+      "../../../bin/usbmode-tun-helper": "usbmode-tun-helper"
     }
   }
 }

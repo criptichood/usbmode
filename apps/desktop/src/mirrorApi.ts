@@ -28,8 +28,23 @@ export interface MirrorStatus {
   camera_facing?: string;
   camera_size?: string;
   camera_fps?: number;
+  recording?: boolean;
+  recording_path?: string;
+  recording_started_at?: number;
+  last_recording?: MirrorRecordingResult;
   error?: string;
   warning?: string;
+}
+
+export interface MirrorRecordingResult {
+  path: string;
+  bytes: number;
+  duration_ms: number;
+  width?: number;
+  height?: number;
+  format: string;
+  has_audio?: boolean;
+  error?: string;
 }
 
 export interface MirrorStartOptions {
@@ -62,6 +77,8 @@ export interface MirrorCameraInfo {
   facing: string;
   active?: string;
   fps?: string;
+  zoom_min?: number;
+  zoom_max?: number;
   sizes?: string[];
 }
 
@@ -276,6 +293,38 @@ export async function launchMirrorApp(pkg: string, serial?: string): Promise<voi
   await parseMirrorJson(res, 'Failed to open app on phone');
 }
 
+export async function startMirrorRecording(path: string): Promise<MirrorStatus> {
+  await ensureMirrorReady();
+  const res = await mirrorFetch('/api/mirror/recording/start', {
+    method: 'POST',
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
+    signal: timeoutSignal(10_000),
+    body: JSON.stringify({ path }),
+  });
+  const data = await parseMirrorJson(res, 'Failed to start video recording');
+  return (data.status ?? {}) as MirrorStatus;
+}
+
+export async function stopMirrorRecording(): Promise<MirrorRecordingResult> {
+  const res = await mirrorFetch('/api/mirror/recording/stop', {
+    method: 'POST',
+    headers: await daemonHeaders(),
+    signal: timeoutSignal(20_000),
+  });
+  const data = await parseMirrorJson(res, 'Failed to stop video recording');
+  const raw = (data.result ?? {}) as Record<string, unknown>;
+  return {
+    path: typeof raw.path === 'string' ? raw.path : '',
+    bytes: typeof raw.bytes === 'number' ? raw.bytes : 0,
+    duration_ms: typeof raw.duration_ms === 'number' ? raw.duration_ms : 0,
+    width: typeof raw.width === 'number' ? raw.width : undefined,
+    height: typeof raw.height === 'number' ? raw.height : undefined,
+    format: typeof raw.format === 'string' ? raw.format : 'mp4',
+    has_audio: typeof raw.has_audio === 'boolean' ? raw.has_audio : undefined,
+    error: typeof raw.error === 'string' ? raw.error : undefined,
+  };
+}
+
 export async function listMirrorCameras(serial?: string): Promise<MirrorCameraInfo[]> {
   await ensureMirrorReady();
   const params = new URLSearchParams();
@@ -294,6 +343,8 @@ export async function listMirrorCameras(serial?: string): Promise<MirrorCameraIn
       facing: typeof c.facing === 'string' ? c.facing : '',
       active: typeof c.active === 'string' ? c.active : undefined,
       fps: typeof c.fps === 'string' ? c.fps : undefined,
+      zoom_min: typeof c.zoom_min === 'number' ? c.zoom_min : undefined,
+      zoom_max: typeof c.zoom_max === 'number' ? c.zoom_max : undefined,
       sizes: Array.isArray(c.sizes) ? c.sizes.filter((s): s is string => typeof s === 'string') : [],
     }))
     .filter((c) => c.id.length > 0);

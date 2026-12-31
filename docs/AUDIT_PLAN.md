@@ -50,7 +50,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
   - **Locations:** `internal/daemon/usage.go`, `internal/daemon/usage_safe_unix.go`, `internal/daemon/usage_safe_windows.go`, `internal/daemon/usage_safe_other.go`, `apps/desktop/src-tauri/src/lib.rs` (`ensure_private_dir`, `write_private_token_file`).
   - **Fixed:** `load()` opens with `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` (Unix) or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows), verifies regular file via `fstat`/handle info, and caps reads at 16 MiB. `saveLocked()` never `chown`s an existing directory, refuses symlink/non-regular targets, uses `f.Chown()` (`fchown(2)`) + `tmp.Sync()` on the open temp file before closing/renaming, and removes all post-close/post-rename path `Chmod`/`Chown`. `ensure_private_dir()` and `write_private_token_file()` in Rust verify `symlink_metadata()`. Regression tests added in `internal/daemon/usage_test.go` and `apps/desktop/src-tauri/src/lib.rs`.
 
-- [~] **SEC-02 — Windows elevated daemon keeps Administrator privileges for all operations** *(P0 ACL, reparse-point, 8.3 short-name & logopen hardening fixed; full privilege split tracked in `SEC-03`)*
+- [x] **SEC-02 — Windows elevated daemon keeps Administrator privileges for all operations** *(ACL/reparse/8.3/logopen hardened and full privilege split completed by SEC-03)*
   - **Locations:** `cmd/usbmode-daemon/logopen_windows.go`, `internal/adb/privdrop_windows.go`, `internal/adb/files.go`, `apps/desktop/src-tauri/src/lib.rs` (`harden_windows_private_acl`).
   - **Fixed (P0):** Added reparse-safe `openSafeLogFile` on Windows (`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFileInformationByHandle` before truncate); added Windows `icacls` user-SID/SYSTEM/Admins DACL hardening on private runtime/data dirs and token file; added `validatePlatformLocalHostPath` in `privdrop_windows.go` to expand 8.3 short names (`GetLongPathName`), block NT device namespaces (`\\?\`, `\\.\`, `\??\`), block NTFS Alternate Data Streams, and reject reparse-point components. Remaining privilege split (unprivileged daemon + narrow TUN helper) is completed in `SEC-03` (Batch P1).
 
@@ -60,7 +60,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
 
 ### P1 — High impact; fix next
 
-- [~] **SEC-03 — Long-lived elevated daemon exposes the whole file-transfer API** *(not completed: architectural split of daemon into unprivileged control + narrow TUN helper still required; do not run new features in elevated daemon)*
+- [x] **SEC-03 — Long-lived elevated daemon exposes the whole file-transfer API** *(split: unprivileged `usbmode-daemon` keeps files/usage/logs/API on 47192; new `usbmode-tun-helper` on 47194 only accepts authenticated loopback `/api/tun/start|stop|status|health|shutdown`; Tauri elevation now starts only the helper)*
   - **Locations:** `apps/desktop/src-tauri/src/lib.rs:459-583` (`elevate_daemon_locked`), `internal/daemon/server.go:34-52` (all routes on the same daemon), `internal/daemon/files.go:57-536` (file handlers).
   - **Issue:** After one TUN connection, the root/Admin process remains alive until app exit and continues serving directory listing, multipart uploads, downloads, path pushes, deletes, and JSON parsing. This is a large privileged attack surface unrelated to TUN.
   - **Fix:** Split into (a) unprivileged control daemon for files/usage/logs and (b) a short-lived or minimal privileged helper that only configures/tears down TUN/routes/DNS (and is invoked per session). At minimum, restrict privileged mem/API surface and run file handlers in a separate unprivileged process.
@@ -180,7 +180,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
   - **Issue:** Users closing the window lose an active tether/proxy unexpectedly; documented behavior contradicts old changelog.
   - **Fix:** Decide product behavior. Recommended: hide window to tray while connected/setting enabled, with explicit tray "Quit USBMode" that tears down tunnel; update docs/changelog accordingly.
 
-- [ ] **QUAL-01 — Large monolithic files**
+- [~] **QUAL-01 — Large monolithic files** *(partial: extracted `clipboard.rs` (162 lines) from `lib.rs`, `service_types.go` + `service_helper.go` from `service.go`, `MirrorSettingsPanel.tsx` + `mirrorSettings.ts` from `MirrorPanel.tsx`; remaining large files: `MirrorWindow.tsx`, `CameraPanel.tsx`, `FileTransferPanel.tsx`, `lib.rs`, `service.go`)*
   - **Locations:** `apps/desktop/src/components/FileTransferPanel.tsx` (1,202 lines), `internal/daemon/service.go` (798), `apps/desktop/src-tauri/src/lib.rs` (802), `apps/desktop/src/App.tsx` (689), `apps/desktop/src/components/DataUsagePanel.tsx` (407).
   - **Issue:** Business logic, IPC, UI state, and lifecycle management are intertwined; harder to test and reason about security boundaries.
   - **Fix:** Extract cohesive modules: Go `internal/daemon` sub-services (files/usage/lifecycle), Rust `daemon.rs`/`elevate.rs`/`dialogs.rs`/`tray.rs`, React hooks for file explorer/transfers; keep behavior unchanged and add tests around extracted pure helpers.
@@ -228,7 +228,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
   - [~] SEC-02 Windows ACL/reparse/8.3-short-name/logopen hardening *(done; privilege split finishes in `SEC-03`)*
   - [x] SEC-05 Windows PowerShell command injection fix in `elevate_daemon_locked` + unit tests
 - [~] **Batch P1 — High-impact security, reliability & CI**
-  - [ ] SEC-03 split privileged TUN helper / reduce elevated API surface *(architectural split — confirm timing vs P2)*
+  - [x] SEC-03 split privileged TUN helper (`cmd/usbmode-tun-helper`, `internal/tunhelper`, daemon client delegation, Tauri elevation helper-only, CI/packaging)
   - [x] SEC-06 `fchown` temp-file handoff to `SUDO_USER` (`WriteTempFileForRealUser` / `FinalizeTempFileForRealUser`)
   - [x] SEC-07 add `O_CLOEXEC` and parent-dir symlink checks to `openSafeLogFile`
   - [x] SEC-08 reject/escape `\n`/`\r` in macOS AppleScript elevation string
@@ -257,7 +257,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
   - [x] REL-15 scope `|| true` to `find` only in `ListFiles`
   - [x] REL-16 `FileTransferPanel` stale reload guard, `mkdir`/`delete` timeouts, upload `serial` ordering
   - [x] REL-17 allow spaces in `DownloadSettingsPanel` folder inputs (trim on blur)
-  - [ ] QUAL-01 split oversized files into cohesive modules
+  - [~] QUAL-01 split oversized files into cohesive modules *(first extraction pass done; further UI/Rust split queued)*
   - [x] QUAL-02 update CHANGELOG/version lockstep (`0.8.0`)
   - [~] QUAL-03 add tests + Rust/frontend lint gates *(clippy warning fixed; 6 Rust unit tests & symlink/corrupt-ledger Go tests added)*
   - [ ] QUAL-04 code signing/notarization + updater plan

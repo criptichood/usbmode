@@ -170,7 +170,7 @@ Useful for real-device mobile web/UI testing against a local dev server:
 - [x] Opt-in **clipboard sync** (default off): phone clipboard → PC when enabled; PC clipboard → phone via side-rail button / Cmd+Ctrl+Shift+V and focus sync. Keyboard typing remains direct input, independent of clipboard.
 - [x] **Multi-device handling**: independent Tether / Files / Mirror device selectors when multiple authorized devices are connected (e.g. one phone tethered, another mirrored/files). Mirror-while-tethering bandwidth indicator remains optional.
 - [~] **Extraction-ready module separation**: mirroring lives in `cmd/usbmode-mirror-helper` + `internal/mirror*` + `apps/desktop/src/mirror*`; no standalone app built (not needed while all work together).
-- [~] **Phone camera**: camera list + in-app camera preview (lens/resolution/fps, Android 12+) implemented in Mirror settings; OS virtual webcam driver/extension remains blocked on code signing/driver work — see `docs/PHONE_WEBCAM_PLAN.md`.
+- [~] **Phone camera**: camera list + dedicated **Camera Studio** tab with live preview, torch/zoom controls, JPEG photo capture and MP4 video recording with phone microphone audio into separate Photos/Videos folders (Android 12+) implemented; OS virtual webcam driver/extension remains blocked on code signing/driver work — see `docs/PHONE_WEBCAM_PLAN.md`.
 
 ---
 

@@ -68,6 +68,8 @@ func NewServer(addr string, mgr *Manager, authToken string, onShutdown func()) *
 	mux.HandleFunc("/api/mirror/apps", s.handleApps)
 	mux.HandleFunc("/api/mirror/apps/launch", s.handleLaunchApp)
 	mux.HandleFunc("/api/mirror/cameras", s.handleCameras)
+	mux.HandleFunc("/api/mirror/recording/start", s.handleRecordingStart)
+	mux.HandleFunc("/api/mirror/recording/stop", s.handleRecordingStop)
 	mux.HandleFunc("/api/mirror/shutdown", s.handleShutdown)
 	mux.HandleFunc("/ws/mirror", s.handleWS)
 
@@ -305,6 +307,40 @@ func (s *Server) handleScreenshot(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/png")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(pngBytes)
+}
+
+func (s *Server) handleRecordingStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	st, err := s.mgr.StartRecording(req.Path)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "status": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st})
+}
+
+func (s *Server) handleRecordingStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	st, result, err := s.mgr.StopRecording()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "status": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": st, "result": result})
 }
 
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
@@ -666,6 +702,12 @@ func (s *Server) dispatchControl(ctrl wsControlRequest) {
 		msg = mirrorproto.EncodeGetClipboard(ctrl.CopyKey)
 	case "start_app":
 		msg, err = mirrorproto.EncodeStartApp(ctrl.Package)
+	case "camera_torch":
+		msg = mirrorproto.EncodeCameraSetTorch(ctrl.On)
+	case "camera_zoom_in":
+		msg = mirrorproto.EncodeCameraZoomIn()
+	case "camera_zoom_out":
+		msg = mirrorproto.EncodeCameraZoomOut()
 	default:
 		return
 	}

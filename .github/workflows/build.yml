@@ -39,10 +39,18 @@ jobs:
           go vet ./...
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-cli
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-daemon
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-mirror-helper
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-tun-helper
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/usbmode-cli
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/usbmode-daemon
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/usbmode-mirror-helper
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/usbmode-tun-helper
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-mirror-helper
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-tun-helper
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-cli
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-daemon
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-mirror-helper
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/usbmode-tun-helper
       - name: Run unit tests with race detector
         run: go test -race -v ./...
 
@@ -122,13 +130,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
-      - name: Build Go agents & daemon (macOS / Linux)
+      - name: Build Go agents, daemon & mirror helper (macOS / Linux)
         if: runner.os != 'Windows'
         run: |
           make agent
           mkdir -p bin
           CGO_ENABLED=0 GOARCH=${{ matrix.goarch }} go build -trimpath -o bin/usbmode-daemon ./cmd/usbmode-daemon
-          ls -lh bin/usbmode-daemon
+          CGO_ENABLED=0 GOARCH=${{ matrix.goarch }} go build -trimpath -o bin/usbmode-mirror-helper ./cmd/usbmode-mirror-helper
+          CGO_ENABLED=0 GOARCH=${{ matrix.goarch }} go build -trimpath -o bin/usbmode-tun-helper ./cmd/usbmode-tun-helper
+          ls -lh bin/usbmode-daemon bin/usbmode-mirror-helper bin/usbmode-tun-helper
 
       - name: Build Go agents, daemon.exe & fetch official Wintun DLL (Windows)
         if: runner.os == 'Windows'

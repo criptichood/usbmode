@@ -26,6 +26,7 @@ $env:GOARCH = "amd64"
 go build -trimpath -o "bin\usbmode.exe" .\cmd\usbmode-cli
 go build -trimpath -o "bin\usbmode-daemon.exe" .\cmd\usbmode-daemon
 go build -trimpath -o "bin\usbmode-mirror-helper.exe" .\cmd\usbmode-mirror-helper
+go build -trimpath -o "bin\usbmode-tun-helper.exe" .\cmd\usbmode-tun-helper
 
 if (-not (Test-Path "bin\wintun.dll")) {
     Write-Host "==> Downloading official signed WireGuard Wintun 0.14.1 DLL..."
@@ -47,7 +48,7 @@ if (-not (Test-Path "bin\wintun.dll")) {
 }
 
 Write-Host "==> Prepared Windows binaries:"
-Get-ChildItem "bin\usbmode.exe", "bin\usbmode-daemon.exe", "bin\wintun.dll"
+Get-ChildItem "bin\usbmode.exe", "bin\usbmode-daemon.exe", "bin\usbmode-mirror-helper.exe", "bin\usbmode-tun-helper.exe", "bin\wintun.dll"
 
 if (-not $SkipTauri) {
     Write-Host "==> Building Windows NSIS (.exe) & MSI (.msi) installers with Tauri v2..."

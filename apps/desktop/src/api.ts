@@ -178,6 +178,25 @@ export async function savePngToNativePath(path: string, pngBase64: string): Prom
   return tauriInvoke<string>('save_png_bytes', { path, pngBase64 });
 }
 
+export interface CameraCaptureDirs {
+  photos: string;
+  videos: string;
+}
+
+export async function defaultCameraCaptureDirs(): Promise<CameraCaptureDirs> {
+  if (!isTauriRuntime()) return { photos: '', videos: '' };
+  try {
+    return await tauriInvoke<CameraCaptureDirs>('default_camera_capture_dirs');
+  } catch {
+    return { photos: '', videos: '' };
+  }
+}
+
+export async function saveCaptureFile(path: string, base64Data: string): Promise<string> {
+  if (!isTauriRuntime()) return path;
+  return tauriInvoke<string>('save_capture_file', { path, base64Data });
+}
+
 export async function resetDaemon(): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<string>('reset_daemon');
@@ -226,6 +245,11 @@ export async function pickLocalSaveFile(
 export async function revealInFinder(path: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await tauriInvoke<void>('reveal_in_finder', { path });
+}
+
+export async function openLocalFolder(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await tauriInvoke<void>('open_local_folder', { path });
 }
 
 /**

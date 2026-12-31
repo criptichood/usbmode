@@ -2,7 +2,7 @@
 
 > **Goal:** Turn a USB-connected Android phone's high-quality rear/front camera **and/or microphone** into a live, low-latency **PC webcam & mic** (for Zoom, Google Meet, Teams, OBS, Discord, or direct desktop recording) with **zero phone app installation** and **zero root**.
 >
-> **Status:** In-app camera list + camera preview implemented (Phase 0/Phase 1 partial). OS-wide virtual webcam/mic drivers require signed native extensions/apps (QUAL-04) and are not yet implemented.
+> **Status:** Phase 1 is implemented as a self-contained in-app **Camera Studio** (dedicated Camera tab, live view, local JPEG photo capture and local MP4 H.264 video recording with phone microphone audio, torch, zoom slider, live lens switching, local gallery/reveal). This deliberately replaces the older test pop-up and does **not** expose a macOS/Windows/Linux system camera: OS-wide virtual webcam/mic drivers require signed native extensions/drivers, which we are explicitly not pursuing now (no Apple Developer ID). For a system-wide Zoom/Meet/OBS camera, the remaining Phase 2 paths are documented below (Linux `v4l2loopback`, Windows Media Foundation virtual camera, or a signed macOS CMIOExtension / OBS bridge).
 
 ---
 
@@ -46,18 +46,20 @@ Keep all camera capture inside the **unprivileged** `cmd/usbmode-mirror-helper` 
 
 ### Phase 0 — Live Camera Probe & Capability Discovery (Low Effort)
 - [x] Add `GET /api/mirror/cameras` on `usbmode-mirror-helper` running `scrcpy-server` with `list_cameras=true` & `list_camera_sizes=true` to return available lenses (front, main rear, ultrawide, tele) and supported resolutions/FPS.
-- [~] Android 12+ requirement enforced by scrcpy-server (clear error surfaced from server log); improve explicit UI copy pending.
+- [x] Android 12+ requirement enforced by scrcpy-server (clear error surfaced from server log); UI copy states Android 12+ and surfaces camera errors with Retry.
 
 ### Phase 1 — In-App Camera Preview, Controls & Local Recording (Zero OS Driver Required)
 - [x] Reuse `internal/mirror` H.264 pipeline with `video_source=camera`, `camera_id`, `camera_size`, `camera_fps`.
-- [x] Add **Camera preview** mode inside the Mirror Settings (source selector + lens/resolution/FPS); controls UI partial:
-  - Lens picker (Front / Rear Main / Ultrawide), Resolution (`720p` / `1080p` / `4K`), FPS (`30` / `60`), Rotation/Mirror-flip toggle.
-  - Live controls: **Torch/Flashlight toggle** (`TYPE_CAMERA_SET_TORCH`), **Zoom In/Out** (`TYPE_CAMERA_ZOOM_IN`/`OUT`), **Snapshot PNG**.
-  - Optional local MP4 recording directly on PC (muxed H.264 without re-encoding).
+- [x] Add a dedicated **Camera** workspace tab as a full **Camera Studio** (no test modal): live view, start/close controls, connection status and Retry, lens/resolution/FPS settings, separate photo/video save folders, and a scrollable local capture gallery.
+  - Lens picker with detected facing/id/FPS/zoom range (Android/scrcpy does not expose lens marketing names reliably), Resolution (`720p` / `1080p` / `4K`), FPS (`30` / `60`); switching lens restarts the camera session from inside the studio and is blocked while recording.
+  - Live controls: **Torch/Flashlight toggle** (`TYPE_CAMERA_SET_TORCH`), **Zoom slider** mapped to scrcpy's discrete `17/16` zoom steps (`TYPE_CAMERA_ZOOM_IN`/`OUT`), and safe live zoom/torch changes while recording.
+  - **Photo capture (JPEG):** native-resolution JPEG capture from the decoded stream, auto-saved to its own folder (default `Pictures/USBMode Camera`) with timestamped `IMG_YYYYMMDD_HHMMSS.jpg` names; independent custom folder picker, thumbnails, Reveal.
+  - **Video recording (MP4):** Go-side MP4 muxer taps the raw scrcpy H.264 stream without re-encoding and writes `VID_YYYYMMDD_HHMMSS.mp4` to its own separate folder (default `Movies/USBMode Camera` on macOS, `Videos/USBMode Camera` on Windows/Linux). Camera sessions request `audio_source=mic-camcorder`, and raw PCM microphone audio is muxed as a second `sowt` LPCM track (48 kHz stereo) with a short silence pad to stay aligned with the seeded keyframe; if the phone blocks mic capture the file falls back to video-only. Independent custom folder picker; recording timer, clean stop/finalize, auto-finalize if the camera stream ends.
+  - Local capture history persisted in metadata (files remain on disk when list cleared). The **Recent captures** card shows only the latest photo and latest video with per-file Reveal plus Photos/Videos folder buttons; older files stay in their folders. Save locations live in one top-level **Save locations** section, and the Camera header includes a multi-phone picker (model + serial) that restarts the camera on the selected phone. No system virtual webcam driver is needed or installed.
 
 ### Phase 2 — Virtual Webcam & Virtual Mic Output (Per-OS)
 - [ ] **Opt-in Phone Mic as PC Mic add-on (`audio_source=mic`, Android 11+):** Toggleable independently of the camera (stream Opus/PCM audio from phone mic → PipeWire/PulseAudio virtual source on Linux, BlackHole/CoreAudio plugin on macOS, or VB-Cable/virtual endpoint on Windows) with live mute button and input level meter.
-- [ ] **Linux first (fastest):** Decode H.264 → YUYV/NV12 and write to `v4l2loopback` (`/dev/videoN`); immediately usable in Chrome, Meet, Zoom, OBS. **Blocked: kernel module/driver setup + per-OS verification.**
+- [ ] **(Deferred — not required for in-app Camera Studio) Linux first (fastest):** Decode H.264 → YUYV/NV12 and write to `v4l2loopback` (`/dev/videoN`); immediately usable in Chrome, Meet, Zoom, OBS. **Blocked: kernel module/driver setup + per-OS verification.**
 - [ ] **macOS — blocked on Apple Developer ID/notarization (QUAL-04):**
   - *Short-term (before Apple Developer ID):* Provide a one-click **OBS Virtual Camera** bridge (or local stream source) so it works immediately without disabling SIP.
   - *Long-term (after `QUAL-04` Apple Developer signing + notarization):* Ship a signed Swift `CMIOExtension` embedded in `USBMode.app/Contents/Library/SystemExtensions/` reading frames from `usbmode-mirror-helper` via App Group / Mach IPC so `"USBMode Camera"` appears natively in Zoom, Meet, FaceTime, and Chrome.

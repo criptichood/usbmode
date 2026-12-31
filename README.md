@@ -43,7 +43,7 @@ Get the latest installers directly from [**GitHub Releases**](https://github.com
 
 1. **Enable USB debugging** once on your Android phone (`Settings > Developer options > USB debugging`).
 2. **Plug in your phone** with a data USB cable and tap **Always allow from this computer** on the phone prompt.
-3. **Open USBMode and click Connect** to share your phone's mobile data and active VPN, or switch to **File Transfer** to browse and copy files.
+3. **Open USBMode and click Connect** to share your phone's mobile data and active VPN, or switch to **File Transfer** to browse and copy files, **Mirror** to view/control the screen, or **Camera** to use the phone as a local camera studio.
 
 After trusting your computer once, USBMode connects automatically even while your phone screen is locked.
 
@@ -61,9 +61,17 @@ After trusting your computer once, USBMode connects automatically even while you
 ### Android Screen Mirror & Remote Control
 * **Dedicated Curved Pop-Out Window:** Mirrors your real Android screen over USB using hardware-accelerated H.264 decoding (WebCodecs) in an aspect-locked curved phone bezel with a detached, collapsible floating control rail — so you can freely switch to Tether, Files, or Usage in the main window.
 * **Direct Mouse, Scroll & Keyboard Control:** Click, drag-scroll, swipe, wheel-scroll, and type directly into your phone, plus Back, Home, Recents, Rotate, Volume, Power/Wake, Pin-on-Top, and Physical Screen Off (keeps the mirror live while darkening your phone's display).
+* **Phone Audio, Clipboard, App Launcher & Camera:** Optional phone audio to PC, opt-in clipboard sync, quick launch installed phone apps, per-workspace multi-device selectors, and a dedicated **Camera Studio** tab (see below).
 * **Instant Screenshots & Media Send:** Copy screenshots directly to your OS clipboard or save full-resolution PNGs via a native Save dialog, and drag-and-drop photos/videos straight onto the phone window at original quality with automatic Android MediaStore/Gallery indexing.
 * **Mobile Web Dev Tools (`adb reverse` + Open URL):** Forward any local dev server port (`3000`, `5173`, `8080`, or custom ports) over USB so your phone's real mobile browser can open `http://127.0.0.1:<port>` without interfering with your phone's Wi-Fi or mobile internet, and toggle Android's on-screen software keyboard for UI/UX testing.
 * **Isolated Security:** Runs in a dedicated unprivileged `usbmode-mirror-helper` sidecar with a SHA-256-verified embedded `scrcpy-server` binary and single-use WebSocket tickets. *(Note: On Xiaomi/MIUI/HyperOS devices, enable **Developer Options → USB debugging (Security settings)** and **Disable permission monitoring**, then reconnect USB to allow simulated touch/key input.)*
+
+### Phone Camera Studio
+* **No driver, no external bridge:** Use your USB-connected Android phone (Android 12+) as a self-contained camera inside USBMode — live preview, **torch**, **zoom slider**, live lens switching, **JPEG photo capture**, and **MP4 video recording** with **phone microphone audio** (`mic-camcorder`). No signed virtual-camera driver, Apple Developer ID, or OBS bridge is required. The camera is intentionally not exposed as a macOS/Windows/Linux system webcam.
+* **Multi-phone selection:** The Camera header shows the selected **Camera phone** (model + serial). With two or more ready phones, a device picker shows each model/serial; switching phones restarts the camera on the newly selected device.
+* **Separate, configurable save locations:** Photos save as `IMG_YYYYMMDD_HHMMSS.jpg` to `Pictures/USBMode Camera` by default; videos save as `VID_YYYYMMDD_HHMMSS.mp4` to `Movies/USBMode Camera` on macOS (`Videos/USBMode Camera` on Windows/Linux). Both locations are changed from the single **Save locations** section at the top of the Camera tab.
+* **Audio in videos:** MP4 recordings carry H.264 video plus a 48 kHz stereo LPCM track captured from the phone microphone (`mic-camcorder`, not device/system output). If the phone blocks mic capture, recording continues silently and is labeled **Silent**.
+* **Recent captures:** Shows only the latest photo and latest video with **Reveal**, plus buttons to open the Photos/Videos folders; older captures remain on disk. Lives in the unprivileged `usbmode-mirror-helper` sidecar.
 
 ### Android USB File Transfer
 * **Phone Memory and SD Card view:** Separates internal Phone Memory from external SD cards with free-space bars and clickable folder breadcrumbs.

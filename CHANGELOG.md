@@ -3,13 +3,15 @@
 All notable changes to **USBMode** follow [Semantic Versioning](https://semver.org/).
 
 ## [0.9.0] — Mirror Clarity, Audio, Clipboard, App Launcher, Multi-Device & Camera Preview
+* **Privilege Split (SEC-03):** new narrow privileged `usbmode-tun-helper` sidecar on `127.0.0.1:47194` handles only authenticated TUN tunnel start/stop/status; the main daemon stays unprivileged for files/usage/logs/API. Custom selects/switches replace native controls.
+* **Camera Studio:** the Phone Camera tab is now a full in-app studio (no test pop-up): live view, lens/resolution/FPS, torch, zoom slider, JPEG photo capture and local MP4 recording with phone microphone audio (`mic-camcorder`, muxed as LPCM with H.264 without re-encoding). Photos and videos save to separate configurable folders (`Pictures/USBMode Camera` and `Movies`/`Videos/USBMode Camera`) controlled from one top-level Save locations section; the Camera header has a multi-phone picker (model + serial) that restarts the camera on switch, and Recent captures shows only the latest photo/video with Reveal plus folder buttons. No OS virtual-camera driver required.
 * **Mirror Clarity & Zoom:** In-window zoom/pan (Fit, 1:1 native pixels, Cmd/Ctrl+wheel, 10–400%), negative LOD bias GPU downscaling, static-frame redraw on resize, text-optimized 30 fps/16 Mbps default preset, larger default window, native full-resolution screenshot for Copy.
 * **Mirror Usability:** Multi-touch pointer forwarding, Alt/Option+wheel pinch-to-zoom gesture, keyboard shortcut help overlay, quick app launcher (installed app list via scrcpy-server, launch via ADB), live Text Sharpness control in the Mirror window.
 * **Drag & Drop Uploads:** Drop files anywhere on the Mirror window or use the Upload button; files go to the dedicated auto-created `/storage/emulated/0/USBMode` folder with MediaStore indexing for Files/Gallery/TikTok pickers.
 * **Phone Audio → PC:** Optional raw PCM (48 kHz stereo) audio forwarding via scrcpy-server with Web Audio playback and mute toggle (Android 11+).
 * **Opt-in Clipboard Sync:** Phone → PC clipboard when enabled; PC → phone via side-rail button / Cmd+Ctrl+Shift+V and focus sync (default off).
 * **Multi-Device:** Independent Tether / File Transfer / Mirror device selectors for setups with multiple USB-connected phones.
-* **Camera Preview:** Phone camera source in Mirror settings (lens/resolution/FPS, Android 12+); OS-wide virtual webcam remains gated by signed native drivers.
+* **Dedicated Camera Tab:** Separate Camera workspace tab with custom dropdowns for lens/resolution/FPS, live Camera Studio preview, torch/zoom controls, JPEG photo capture and MP4 video recording with local gallery/reveal; OS-wide virtual webcam remains gated by signed native drivers.
 * **Audit Hardening:** Scoped daemon termination by port/process name (SEC-04), dynamic phone DNS for TUN + Linux resolv.conf fallback (REL-07), macOS startup scutil heal + global state restore (REL-08), GitHub Actions pinned to commit SHAs (SEC-14), Rust fmt/clippy/test CI gate (QUAL-03).
 
 ## [0.8.0] — Data Usage Analytics, Security Hardening & Cross-OS Reliability

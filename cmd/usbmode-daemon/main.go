@@ -18,6 +18,7 @@ import (
 
 	"github.com/criptichood/usbmode/internal/daemon"
 	"github.com/criptichood/usbmode/internal/osnet"
+	"github.com/criptichood/usbmode/internal/tunhelper"
 )
 
 const defaultDaemonAddr = "127.0.0.1:47192"
@@ -44,6 +45,7 @@ func main() {
 	tokenFile := flag.String("token-file", "", "path to file containing per-session API bearer token")
 	logFile := flag.String("log-file", "", "optional path for daemon log file (opened with O_NOFOLLOW 0600)")
 	usageFile := flag.String("usage-file", "", "path to persistent data-usage ledger JSON (defaults to per-user config dir)")
+	tunHelperAddr := flag.String("tun-helper-addr", "", "optional loopback address of privileged usbmode-tun-helper (e.g. 127.0.0.1:47194)")
 	parentPID := flag.Int("parent-pid", 0, "optional desktop parent PID to watch; auto-exits when parent terminates")
 	allowUnauth := flag.Bool("allow-unauthenticated", false, "disable bearer token requirement (local CLI debugging only)")
 	flag.Parse()
@@ -84,7 +86,15 @@ func main() {
 	if osnet.CheckPrivileges() == nil {
 		_ = osnet.HealStaleState()
 	}
-	svc := daemon.NewService(*adbPath, daemon.NewUsageStore(usagePath))
+	var tunHelper *tunhelper.Client
+	if strings.TrimSpace(*tunHelperAddr) != "" {
+		client, err := tunhelper.NewClient(*tunHelperAddr, authToken)
+		if err != nil {
+			log.Fatalf("invalid --tun-helper-addr: %v", err)
+		}
+		tunHelper = client
+	}
+	svc := daemon.NewService(*adbPath, daemon.NewUsageStore(usagePath), tunHelper)
 	defer svc.Close()
 
 	stopCh := make(chan struct{})

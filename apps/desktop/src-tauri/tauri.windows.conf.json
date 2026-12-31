@@ -4,6 +4,7 @@
     "resources": {
       "../../../bin/usbmode-daemon.exe": "usbmode-daemon.exe",
       "../../../bin/usbmode-mirror-helper.exe": "usbmode-mirror-helper.exe",
+      "../../../bin/usbmode-tun-helper.exe": "usbmode-tun-helper.exe",
       "../../../bin/wintun.dll": "wintun.dll"
     }
   }

@@ -65,6 +65,10 @@ export interface MirrorRenderer {
   render(frame: VideoFrame): void;
   /** Redraws the last uploaded frame after a canvas/window resize or view zoom change. */
   redraw(): void;
+  /** Captures the currently displayed frame as a PNG blob (full current canvas resolution). */
+  capturePng(): Promise<Blob | null>;
+  /** Captures the latest camera/source frame at native resolution as PNG or JPEG. */
+  captureImage(type?: string, quality?: number): Promise<Blob | null>;
   setSharpness(value: number): void;
   dispose(): void;
 }
@@ -173,15 +177,8 @@ function createWebGL2Renderer(canvas: HTMLCanvasElement, initialSharpness: numbe
   let sourceW = 0;
   let sourceH = 0;
 
-  const draw = () => {
-    if (disposed || !hasFrame || gl.isContextLost()) return;
-    const [outW, outH] = backingStoreSize(canvas, sourceW, sourceH);
-    if (canvas.width !== outW || canvas.height !== outH) {
-      canvas.width = outW;
-      canvas.height = outH;
-    }
+  const renderTarget = (outW: number, outH: number) => {
     gl.viewport(0, 0, outW, outH);
-
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     // Only build mipmaps when we are actually minifying (zoomed out / fit view).
@@ -203,6 +200,67 @@ function createWebGL2Renderer(canvas: HTMLCanvasElement, initialSharpness: numbe
     gl.uniform1f(uLodBias, DEFAULT_LOD_BIAS);
     gl.bindVertexArray(vao);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  };
+
+  const draw = () => {
+    if (disposed || !hasFrame || gl.isContextLost()) return;
+    const [outW, outH] = backingStoreSize(canvas, sourceW, sourceH);
+    if (canvas.width !== outW || canvas.height !== outH) {
+      canvas.width = outW;
+      canvas.height = outH;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    renderTarget(outW, outH);
+  };
+
+  const captureWebglImage = (type: string, quality: number | undefined): Promise<Blob | null> => {
+    if (disposed || !hasFrame || gl.isContextLost()) return Promise.resolve(null);
+    const w = sourceW;
+    const h = sourceH;
+    if (w <= 0 || h <= 0) return Promise.resolve(null);
+    const fb = gl.createFramebuffer();
+    const outTex = gl.createTexture();
+    if (!fb || !outTex) {
+      if (fb) gl.deleteFramebuffer(fb);
+      if (outTex) gl.deleteTexture(outTex);
+      return Promise.resolve(null);
+    }
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, outTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, outTex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        return Promise.resolve(null);
+      }
+      renderTarget(w, h);
+      const pixels = new Uint8Array(w * h * 4);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      draw();
+      // WebGL framebuffer origin is bottom-left; flip rows for ImageData (top-left origin).
+      const flipped = new Uint8ClampedArray(w * h * 4);
+      const rowBytes = w * 4;
+      for (let y = 0; y < h; y++) {
+        flipped.set(pixels.subarray((h - 1 - y) * rowBytes, (h - y) * rowBytes), y * rowBytes);
+      }
+      const offscreen = document.createElement('canvas');
+      offscreen.width = w;
+      offscreen.height = h;
+      const ctx = offscreen.getContext('2d');
+      if (!ctx) return Promise.resolve(null);
+      ctx.putImageData(new ImageData(flipped, w, h), 0, 0);
+      return new Promise<Blob | null>((resolve) => offscreen.toBlob((blob) => resolve(blob), type, quality));
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(fb);
+      gl.deleteTexture(outTex);
+    }
   };
 
   return {
@@ -228,6 +286,12 @@ function createWebGL2Renderer(canvas: HTMLCanvasElement, initialSharpness: numbe
     },
     redraw() {
       draw();
+    },
+    capturePng() {
+      return captureWebglImage('image/png', undefined);
+    },
+    captureImage(type = 'image/png', quality) {
+      return captureWebglImage(type, quality);
     },
     dispose() {
       if (disposed) return;
@@ -271,6 +335,27 @@ function create2DRenderer(canvas: HTMLCanvasElement): MirrorRenderer {
     c.drawImage(lastBitmap, 0, 0, canvas.width, canvas.height);
   };
 
+  const captureImage = (type = 'image/png', quality?: number): Promise<Blob | null> => {
+    if (disposed) return Promise.resolve(null);
+    if (lastBitmap && lastSourceW > 0 && lastSourceH > 0) {
+      const offscreen = document.createElement('canvas');
+      offscreen.width = lastSourceW;
+      offscreen.height = lastSourceH;
+      const c = offscreen.getContext('2d');
+      if (c) {
+        c.imageSmoothingEnabled = true;
+        c.imageSmoothingQuality = 'high';
+        c.drawImage(lastBitmap, 0, 0, lastSourceW, lastSourceH);
+        return new Promise<Blob | null>((resolve) =>
+          offscreen.toBlob((blob) => resolve(blob), type, quality)
+        );
+      }
+    }
+    return new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((blob) => resolve(blob), type, quality)
+    );
+  };
+
   return {
     backend: '2d',
     setSharpness() {
@@ -307,6 +392,10 @@ function create2DRenderer(canvas: HTMLCanvasElement): MirrorRenderer {
     redraw() {
       drawBitmap();
     },
+    capturePng() {
+      return captureImage('image/png');
+    },
+    captureImage,
     dispose() {
       if (disposed) return;
       disposed = true;

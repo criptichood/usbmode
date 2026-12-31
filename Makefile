@@ -2,9 +2,9 @@ GO ?= $(shell which go 2>/dev/null || echo "$(HOME)/.local/opt/go/bin/go")
 BIN_DIR := bin
 AGENT_EMBED_DIR := internal/agentbin/bin
 
-.PHONY: all agent cli daemon mirror-helper desktop-ui desktop-build install-macos clean test
+.PHONY: all agent cli daemon mirror-helper tun-helper desktop-ui desktop-build install-macos clean test
 
-all: agent cli daemon mirror-helper
+all: agent cli daemon mirror-helper tun-helper
 
 agent:
 	@mkdir -p $(AGENT_EMBED_DIR)
@@ -27,6 +27,11 @@ mirror-helper:
 	$(GO) build -trimpath -o $(BIN_DIR)/usbmode-mirror-helper ./cmd/usbmode-mirror-helper
 	@ls -lh $(BIN_DIR)/usbmode-mirror-helper
 
+tun-helper:
+	@mkdir -p $(BIN_DIR)
+	$(GO) build -trimpath -o $(BIN_DIR)/usbmode-tun-helper ./cmd/usbmode-tun-helper
+	@ls -lh $(BIN_DIR)/usbmode-tun-helper
+
 desktop-ui:
 	cd apps/desktop && npm run build
 
@@ -36,6 +41,8 @@ desktop-build: all
 install-macos: desktop-build
 	@pkill -x "usbmode-desktop" 2>/dev/null || true
 	@pkill -x "usbmode-daemon" 2>/dev/null || true
+	@pkill -x "usbmode-mirror-helper" 2>/dev/null || true
+	@pkill -x "usbmode-tun-helper" 2>/dev/null || true
 	@sleep 0.5
 	@rm -rf /Applications/USBMode.app
 	@cp -R apps/desktop/src-tauri/target/release/bundle/macos/USBMode.app /Applications/USBMode.app

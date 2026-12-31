@@ -450,3 +450,76 @@ describe('mirror view zoom/pan math', () => {
     assert.equal(oneToOneMirrorZoom(viewport, source, 1), 3);
   });
 });
+
+import {
+  captureStamp,
+  formatMediaDuration,
+  joinLocalPath as joinCameraPath,
+  loadCameraCaptureDirs,
+  loadCameraGallery,
+  photoFilename,
+  saveCameraCaptureDir,
+  saveCameraGallery,
+  uniqueFilename,
+  videoFilename,
+} from '../src/cameraMedia.ts';
+
+describe('phone camera media helpers', () => {
+  it('builds timestamped photo and video filenames', () => {
+    const date = new Date(2026, 11, 31, 9, 5, 7);
+    assert.equal(captureStamp(date), '20261231_090507');
+    assert.equal(photoFilename(date), 'IMG_20261231_090507.jpg');
+    assert.equal(videoFilename(date), 'VID_20261231_090507.mp4');
+  });
+
+  it('avoids filename collisions in one second', () => {
+    assert.equal(uniqueFilename('IMG_1.jpg', []), 'IMG_1.jpg');
+    assert.equal(uniqueFilename('IMG_1.jpg', ['IMG_1.jpg']), 'IMG_1_1.jpg');
+    assert.equal(
+      uniqueFilename('IMG_1.jpg', ['IMG_1.jpg', 'IMG_1_1.jpg']),
+      'IMG_1_2.jpg'
+    );
+  });
+
+  it('joins POSIX and Windows capture folders', () => {
+    assert.equal(joinCameraPath('/Users/me/Pictures/USBMode Camera', 'a.jpg'), '/Users/me/Pictures/USBMode Camera/a.jpg');
+    assert.equal(joinCameraPath('C:\\Users\\me\\Pictures\\', 'a.mp4'), 'C:\\Users\\me\\Pictures\\a.mp4');
+  });
+
+  it('formats recording durations', () => {
+    assert.equal(formatMediaDuration(0), '0:00');
+    assert.equal(formatMediaDuration(65_000), '1:05');
+    assert.equal(formatMediaDuration(3_665_000), '1:01:05');
+  });
+
+  it('persists separate photo and video folders independently', () => {
+    installMockLocalStorage();
+    saveCameraCaptureDir('photos', '/Users/me/Pictures/USBMode Camera');
+    saveCameraCaptureDir('videos', '/Users/me/Movies/USBMode Camera');
+    assert.deepEqual(loadCameraCaptureDirs(), {
+      photos: '/Users/me/Pictures/USBMode Camera',
+      videos: '/Users/me/Movies/USBMode Camera',
+    });
+    saveCameraCaptureDir('videos', '');
+    assert.equal(loadCameraCaptureDirs().videos, '');
+    assert.equal(loadCameraCaptureDirs().photos, '/Users/me/Pictures/USBMode Camera');
+  });
+
+  it('persists capture metadata without ephemeral blob URLs', () => {
+    installMockLocalStorage();
+    saveCameraGallery([
+      {
+        id: 'a',
+        kind: 'photo',
+        name: 'IMG.jpg',
+        path: '/tmp/IMG.jpg',
+        createdAt: 123,
+        url: 'blob:ephemeral',
+      },
+    ]);
+    const loaded = loadCameraGallery();
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0].name, 'IMG.jpg');
+    assert.equal(loaded[0].url, undefined);
+  });
+});

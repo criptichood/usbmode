@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   BarChart3,
+  Camera,
   Check,
   FolderOpen,
   Globe,
@@ -30,6 +31,7 @@ import {
   setTrayStatus,
   subscribeDaemonEvents,
 } from './api';
+import { CameraPanel } from './components/CameraPanel';
 import { DataUsagePanel } from './components/DataUsagePanel';
 import { DeviceCard } from './components/DeviceCard';
 import { ErrorAlert } from './components/ErrorAlert';
@@ -50,6 +52,7 @@ export default function App() {
   const [selectedSerial, setSelectedSerial] = useState('');
   const [filesSerial, setFilesSerial] = useState('');
   const [mirrorSerial, setMirrorSerial] = useState('');
+  const [cameraSerial, setCameraSerial] = useState('');
   const [busy, setBusy] = useState(false);
   const [resettingDaemon, setResettingDaemon] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -58,7 +61,7 @@ export default function App() {
   const [dismissedStatusError, setDismissedStatusError] = useState<string | null>(null);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logTab, setLogTab] = useState<LogTab>('connection');
-  const [activeView, setActiveView] = useState<'tether' | 'files' | 'mirror' | 'usage'>('tether');
+  const [activeView, setActiveView] = useState<'tether' | 'files' | 'mirror' | 'camera' | 'usage'>('tether');
 
   const stopEventsRef = useRef<(() => void) | null>(null);
   const nextClientErrId = useRef(1_000_000);
@@ -175,6 +178,11 @@ export default function App() {
     () => pickReadyDevice(mirrorSerial),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [mirrorSerial, readyDevicesKey]
+  );
+  const cameraDevice = useMemo(
+    () => pickReadyDevice(cameraSerial),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cameraSerial, readyDevicesKey]
   );
 
   const handleToggleConnection = async () => {
@@ -394,7 +402,7 @@ export default function App() {
 
       {/* Primary View Switcher: Tether | Files | Data Usage */}
       <nav
-        className="subtle-surface grid grid-cols-4 gap-1 rounded-xl p-1"
+        className="subtle-surface grid grid-cols-5 gap-1 rounded-xl p-1"
         aria-label="Primary workspace"
       >
         <button
@@ -435,6 +443,19 @@ export default function App() {
         >
           <Smartphone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           Mirror
+        </button>
+        <button
+          type="button"
+          aria-pressed={activeView === 'camera'}
+          onClick={() => setActiveView('camera')}
+          className={`flex items-center justify-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs font-semibold transition-all ${
+            activeView === 'camera'
+              ? 'card-surface text-emerald-500 shadow-xs'
+              : 'text-muted hover:text-current'
+          }`}
+        >
+          <Camera className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          Camera
         </button>
         <button
           type="button"
@@ -484,6 +505,15 @@ export default function App() {
         {activeView === 'usage' ? (
           <PanelErrorBoundary name="Data Usage">
             <DataUsagePanel onError={recordClientError} />
+          </PanelErrorBoundary>
+        ) : activeView === 'camera' ? (
+          <PanelErrorBoundary name="Phone Camera">
+            <CameraPanel
+              device={cameraDevice}
+              devices={devices}
+              onSelectDevice={setCameraSerial}
+              onError={recordClientError}
+            />
           </PanelErrorBoundary>
         ) : activeView === 'mirror' ? (
           <PanelErrorBoundary name="Screen Mirror">

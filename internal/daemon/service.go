@@ -11,12 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/criptichood/usbmode/internal/adb"
 	"github.com/criptichood/usbmode/internal/metrics"
 	"github.com/criptichood/usbmode/internal/osnet"
 	"github.com/criptichood/usbmode/internal/protocol"
+	"github.com/criptichood/usbmode/internal/tunhelper"
 	"github.com/criptichood/usbmode/internal/tunnel"
 )
 
@@ -27,93 +29,41 @@ const (
 	maxSubscribers = 16
 )
 
-// ConnectionState represents the current lifecycle state of the USBMode tunnel.
-type ConnectionState string
-
-const (
-	StateDisconnected  ConnectionState = "disconnected"
-	StateConnecting    ConnectionState = "connecting"
-	StateConnected     ConnectionState = "connected"
-	StateDisconnecting ConnectionState = "disconnecting"
-	StateError         ConnectionState = "error"
-)
-
-// SpeedPoint is a single 1-second bandwidth sample for UI sparklines/charts.
-type SpeedPoint struct {
-	Timestamp     int64   `json:"timestamp"`
-	RxBytesPerSec float64 `json:"rx_bytes_per_sec"`
-	TxBytesPerSec float64 `json:"tx_bytes_per_sec"`
-	ActiveStreams int64   `json:"active_streams"`
-}
-
-// LogEntry is a structured diagnostic event streamed to the UI.
-type LogEntry struct {
-	ID        uint64 `json:"id"`
-	Timestamp int64  `json:"timestamp"`
-	Level     string `json:"level"`
-	Message   string `json:"message"`
-}
-
-// StatusSnapshot is the full daemon status payload returned by /api/status and SSE events.
-type StatusSnapshot struct {
-	Version       string           `json:"version"`
-	PID           int              `json:"pid"`
-	OS            string           `json:"os"`
-	Arch          string           `json:"arch"`
-	Elevated      bool             `json:"elevated"`
-	AutoReconnect bool             `json:"auto_reconnect"`
-	State         ConnectionState  `json:"state"`
-	Mode          tunnel.Mode      `json:"mode"`
-	Device        *adb.Device      `json:"device,omitempty"`
-	TUNInterface  string           `json:"tun_interface,omitempty"`
-	ListenAddr    string           `json:"listen_addr,omitempty"`
-	ConnectedAt   int64            `json:"connected_at,omitempty"`
-	UptimeSec     int64            `json:"uptime_sec"`
-	LastError     string           `json:"last_error,omitempty"`
-	LastErrorCode string           `json:"last_error_code,omitempty"`
-	AdbError      string           `json:"adb_error,omitempty"`
-	Metrics       metrics.Snapshot `json:"metrics"`
-	History       []SpeedPoint     `json:"history"`
-	Devices       []adb.Device     `json:"devices"`
-}
-
-// ConnectRequest configures a tunnel connection initiated over IPC.
-type ConnectRequest struct {
-	Mode       tunnel.Mode `json:"mode"`
-	Serial     string      `json:"serial,omitempty"`
-	ListenAddr string      `json:"listen_addr,omitempty"`
-	TUNName    string      `json:"tun_name,omitempty"`
-	MTU        int         `json:"mtu,omitempty"`
-}
-
 // Service owns the tunnel Engine lifecycle, device polling, rolling speed history, and logs.
 type Service struct {
-	adbPath  string
-	elevated bool
-	usage    *UsageStore
+	adbPath   string
+	tunHelper *tunhelper.Client
+	usage     *UsageStore
+
+	elevatedFlag atomic.Bool
 
 	adbMu     sync.Mutex
 	adbClient *adb.Client
 
-	mu             sync.RWMutex
-	state          ConnectionState
-	mode           tunnel.Mode
-	autoReconnect  bool
-	wantReconnect  bool
-	lastConnectReq ConnectRequest
-	engine         *tunnel.Engine
-	connectCancel  context.CancelFunc
-	connectSeq     uint64
-	closed         bool
-	connectedAt    time.Time
-	lastError      string
-	lastErrorCode  string
-	adbError       string
-	lastMetrics    metrics.Snapshot
-	history        []SpeedPoint
-	devices        []adb.Device
-	logs           []LogEntry
-	nextLogID      uint64
+	mu              sync.RWMutex
+	state           ConnectionState
+	mode            tunnel.Mode
+	autoReconnect   bool
+	wantReconnect   bool
+	lastConnectReq  ConnectRequest
+	engine          *tunnel.Engine
+	helperConnected bool
+	helperDevice    adb.Device
+	helperTunIface  string
+	helperListen    string
+	helperMetrics   metrics.Snapshot
+	connectCancel   context.CancelFunc
+	connectSeq      uint64
+	closed          bool
+	connectedAt     time.Time
+	lastError       string
+	lastErrorCode   string
+	adbError        string
+	lastMetrics     metrics.Snapshot
+	history         []SpeedPoint
+	devices         []adb.Device
+	logs            []LogEntry
+	nextLogID       uint64
 
 	// Auto-reconnect backoff so a persistent failure (e.g. phone authorized but
 	// agent cannot start) does not hammer adb or flood the error log every poll tick.
@@ -132,11 +82,20 @@ type Service struct {
 }
 
 // NewService creates a new USBMode daemon controller and starts background device/telemetry loops.
-func NewService(adbPath string, usage *UsageStore) *Service {
+// When tunHelper is provided, TUN mode is delegated to the narrow privileged helper and the
+// daemon itself can remain unprivileged for files/usage/logs/API.
+func NewService(adbPath string, usage *UsageStore, helpers ...*tunhelper.Client) *Service {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
+	var helper *tunhelper.Client
+	for _, h := range helpers {
+		if h != nil {
+			helper = h
+			break
+		}
+	}
 	s := &Service{
 		adbPath:       adbPath,
-		elevated:      osnet.CheckPrivileges() == nil,
+		tunHelper:     helper,
 		usage:         usage,
 		state:         StateDisconnected,
 		mode:          tunnel.ModeTUN,
@@ -151,7 +110,10 @@ func NewService(adbPath string, usage *UsageStore) *Service {
 		closedDone:    make(chan struct{}),
 	}
 
-	s.addLog("info", fmt.Sprintf("usbmode-daemon %s started (os=%s/%s elevated=%v)", DaemonVersion, runtime.GOOS, runtime.GOARCH, s.isElevated()))
+	if helper == nil {
+		s.elevatedFlag.Store(osnet.CheckPrivileges() == nil)
+	}
+	s.addLog("info", fmt.Sprintf("usbmode-daemon %s started (os=%s/%s elevated=%v helper=%v)", DaemonVersion, runtime.GOOS, runtime.GOARCH, s.isElevated(), helper != nil))
 
 	// Device discovery runs inside devicePollLoop instead of synchronously here so a slow
 	// or missing adb never delays the HTTP API becoming ready (which previously could make
@@ -164,7 +126,7 @@ func NewService(adbPath string, usage *UsageStore) *Service {
 }
 
 func (s *Service) isElevated() bool {
-	return s.elevated
+	return s.elevatedFlag.Load()
 }
 
 func (s *Service) getADBClient() (*adb.Client, error) {
@@ -295,15 +257,7 @@ func (s *Service) connect(ctx context.Context, req ConnectRequest, quietFailure 
 	s.addLog("info", fmt.Sprintf("Connecting in %s mode (serial=%q)...", req.Mode, req.Serial))
 	s.broadcast()
 
-	eng, err := tunnel.Start(startCtx, tunnel.Config{
-		Mode:       req.Mode,
-		Serial:     req.Serial,
-		ListenAddr: req.ListenAddr,
-		TUNName:    req.TUNName,
-		MTU:        req.MTU,
-		ADBPath:    s.adbPath,
-	})
-	if err != nil {
+	handleError := func(err error) (StatusSnapshot, error) {
 		s.mu.Lock()
 		if s.connectSeq == seq && s.state == StateConnecting {
 			if errors.Is(err, context.Canceled) {
@@ -325,6 +279,76 @@ func (s *Service) connect(ctx context.Context, req ConnectRequest, quietFailure 
 		return snap, err
 	}
 
+	// TUN mode with a configured privileged helper: the unprivileged daemon delegates
+	// only TUN start/stop/status to usbmode-tun-helper, keeping all file/usage/API
+	// handlers out of the privileged process.
+	if req.Mode == tunnel.ModeTUN && s.tunHelper != nil {
+		st, err := s.tunHelper.Start(startCtx, tunhelper.StartRequest{
+			Serial:     req.Serial,
+			ListenAddr: req.ListenAddr,
+			TUNName:    req.TUNName,
+			MTU:        req.MTU,
+			ADBPath:    s.adbPath,
+		})
+		if err != nil {
+			return handleError(err)
+		}
+		s.elevatedFlag.Store(true)
+		var dev adb.Device
+		if st.Device != nil {
+			dev = *st.Device
+		}
+		s.mu.Lock()
+		if s.closed || s.connectSeq != seq || s.state != StateConnecting {
+			snap := s.snapshotLocked()
+			s.mu.Unlock()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = s.tunHelper.Stop(ctx)
+			cancel()
+			return snap, errors.New("connection cancelled during startup")
+		}
+		connectedAt := time.Now()
+		if st.ConnectedAt > 0 {
+			connectedAt = time.UnixMilli(st.ConnectedAt)
+		}
+		if st.Metrics.Timestamp.IsZero() {
+			st.Metrics.Timestamp = connectedAt
+		}
+		s.engine = nil
+		s.helperConnected = true
+		s.helperDevice = dev
+		s.helperTunIface = st.TUNInterface
+		s.helperListen = st.ListenAddr
+		s.helperMetrics = st.Metrics
+		s.state = StateConnected
+		s.mode = tunnel.ModeTUN
+		s.connectedAt = connectedAt
+		s.lastError = ""
+		s.lastErrorCode = ""
+		s.reconnectAttempts = 0
+		s.nextReconnectAt = time.Time{}
+		s.lastMetrics = st.Metrics
+		snap := s.snapshotLocked()
+		s.mu.Unlock()
+
+		s.usage.StartSession(dev.Serial, dev.Model, string(tunnel.ModeTUN), connectedAt)
+		s.addLog("info", fmt.Sprintf("Connected to %s (%s) — Virtual NIC %s active via privileged helper (VPN=%v)", dev.Model, dev.Serial, st.TUNInterface, dev.VPNActive))
+		s.broadcast()
+		return snap, nil
+	}
+
+	eng, err := tunnel.Start(startCtx, tunnel.Config{
+		Mode:       req.Mode,
+		Serial:     req.Serial,
+		ListenAddr: req.ListenAddr,
+		TUNName:    req.TUNName,
+		MTU:        req.MTU,
+		ADBPath:    s.adbPath,
+	})
+	if err != nil {
+		return handleError(err)
+	}
+
 	dev := eng.Device()
 	s.mu.Lock()
 	if s.closed || s.connectSeq != seq || s.state != StateConnecting {
@@ -335,6 +359,7 @@ func (s *Service) connect(ctx context.Context, req ConnectRequest, quietFailure 
 	}
 	connectedAt := time.Now()
 	s.engine = eng
+	s.helperConnected = false
 	s.state = StateConnected
 	s.mode = eng.Mode()
 	s.connectedAt = connectedAt
@@ -401,7 +426,9 @@ func (s *Service) Disconnect() error {
 	s.nextReconnectAt = time.Time{}
 	cancelConnect := s.connectCancel
 	eng := s.engine
-	if eng == nil {
+	helperConnected := s.helperConnected
+	helper := s.tunHelper
+	if eng == nil && !helperConnected {
 		if s.state == StateError || s.state == StateConnecting {
 			s.state = StateDisconnected
 			s.lastError = ""
@@ -414,6 +441,44 @@ func (s *Service) Disconnect() error {
 		s.broadcast()
 		return nil
 	}
+
+	if helperConnected && helper != nil {
+		s.state = StateDisconnecting
+		s.mu.Unlock()
+		if cancelConnect != nil {
+			cancelConnect()
+		}
+		s.addLog("info", "Disconnecting USBMode tunnel and restoring network routes...")
+		s.broadcast()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		st, stopErr := helper.Stop(ctx)
+		cancel()
+
+		s.mu.Lock()
+		metricsSnap := s.helperMetrics
+		if stopErr == nil && st.Metrics.BytesRxTotal >= metricsSnap.BytesRxTotal && st.Metrics.BytesTxTotal >= metricsSnap.BytesTxTotal {
+			metricsSnap = st.Metrics
+		}
+		if s.helperConnected {
+			s.helperConnected = false
+			s.clearHelperLocked()
+		}
+		s.state = StateDisconnected
+		s.connectedAt = time.Time{}
+		s.lastError = ""
+		s.lastErrorCode = ""
+		s.mu.Unlock()
+
+		s.usage.FinishSession(metricsSnap.BytesRxTotal, metricsSnap.BytesTxTotal, time.Now())
+		if stopErr != nil {
+			s.addLog("warn", fmt.Sprintf("Disconnect helper warning: %v", stopErr))
+		}
+		s.addLog("info", "Disconnected cleanly.")
+		s.broadcast()
+		return nil
+	}
+
 	s.state = StateDisconnecting
 	s.mu.Unlock()
 	if cancelConnect != nil {
@@ -549,28 +614,63 @@ func (s *Service) telemetryLoop() {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			s.mu.Lock()
+			s.mu.RLock()
 			eng := s.engine
-			connected := eng != nil && s.state == StateConnected
-			var snap metrics.Snapshot
-			if connected {
-				snap = eng.Metrics().Sample()
-				s.lastMetrics = snap
-				pt := SpeedPoint{
-					Timestamp:     snap.Timestamp.UnixMilli(),
-					RxBytesPerSec: snap.RxBytesPerSec,
-					TxBytesPerSec: snap.TxBytesPerSec,
-					ActiveStreams: snap.ActiveStreams,
+			connectedLocal := eng != nil && s.state == StateConnected
+			helperConnected := s.helperConnected && s.state == StateConnected && s.tunHelper != nil
+			helper := s.tunHelper
+			s.mu.RUnlock()
+
+			if helperConnected && helper != nil {
+				ctx, cancel := context.WithTimeout(s.baseCtx, 2*time.Second)
+				st, err := helper.Status(ctx)
+				cancel()
+				if s.baseCtx.Err() != nil {
+					return
 				}
-				if len(s.history) >= maxHistoryPts {
-					copy(s.history, s.history[1:])
-					s.history[len(s.history)-1] = pt
-				} else {
-					s.history = append(s.history, pt)
+				if err != nil {
+					s.handleHelperClosed("TUN helper unavailable: "+err.Error(), ErrCodeConnectFailed, false)
+					continue
 				}
+				if !st.Running {
+					msg := st.LastError
+					if msg == "" {
+						msg = "USB device disconnected or agent stopped"
+					}
+					code := st.LastErrorCode
+					if code == "" {
+						code = ErrCodeDeviceDisconnected
+					}
+					s.handleHelperClosed(msg, code, true)
+					continue
+				}
+				s.mu.Lock()
+				if s.helperConnected && s.state == StateConnected && s.tunHelper == helper {
+					s.helperMetrics = st.Metrics
+					s.lastMetrics = st.Metrics
+					if st.Device != nil {
+						s.helperDevice = *st.Device
+					}
+					s.helperTunIface = st.TUNInterface
+					s.helperListen = st.ListenAddr
+					s.appendHistoryLocked(st.Metrics)
+				}
+				s.mu.Unlock()
+				ticks++
+				s.usage.UpdateActive(st.Metrics.BytesRxTotal, st.Metrics.BytesTxTotal, time.Now())
+				if ticks%30 == 0 {
+					s.usage.Flush()
+				}
+				s.broadcast()
+				continue
 			}
-			s.mu.Unlock()
-			if connected {
+
+			if connectedLocal && eng != nil {
+				s.mu.Lock()
+				snap := eng.Metrics().Sample()
+				s.lastMetrics = snap
+				s.appendHistoryLocked(snap)
+				s.mu.Unlock()
 				ticks++
 				s.usage.UpdateActive(snap.BytesRxTotal, snap.BytesTxTotal, time.Now())
 				if ticks%30 == 0 {
@@ -594,6 +694,9 @@ func (s *Service) devicePollLoop() {
 	if s.refreshDevices(true) {
 		s.broadcast()
 	}
+	if s.refreshHelperReady() {
+		s.broadcast()
+	}
 	ticker := time.NewTicker(4 * time.Second)
 	defer ticker.Stop()
 
@@ -606,6 +709,9 @@ func (s *Service) devicePollLoop() {
 			pollCount++
 			// Full enrichment (VPN state + ABI) every other tick; lightweight listing in between.
 			if s.refreshDevices(pollCount%2 == 0) {
+				s.broadcast()
+			}
+			if s.refreshHelperReady() {
 				s.broadcast()
 			}
 			s.maybeAutoReconnect()
@@ -788,6 +894,12 @@ func (s *Service) snapshotLocked() StatusSnapshot {
 		snap.Device = &dev
 		snap.TUNInterface = s.engine.TUNInterface()
 		snap.ListenAddr = s.engine.ListenAddr()
+	} else if s.helperConnected {
+		dev := s.helperDevice
+		snap.Device = &dev
+		snap.TUNInterface = s.helperTunIface
+		snap.ListenAddr = s.helperListen
+		snap.Metrics = s.helperMetrics
 	}
 	if !s.connectedAt.IsZero() && s.state == StateConnected {
 		snap.ConnectedAt = s.connectedAt.UnixMilli()

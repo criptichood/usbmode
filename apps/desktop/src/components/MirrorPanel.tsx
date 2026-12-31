@@ -8,7 +8,6 @@ import {
   Download,
   ExternalLink,
   Globe,
-  Keyboard,
   Loader2,
   Maximize2,
   Minimize2,
@@ -42,7 +41,6 @@ import {
   captureMirrorScreenshot,
   extractH264CodecString,
   fetchMirrorStatus,
-  listMirrorCameras,
   listReversePorts,
   mapCanvasPointerToDevice,
   mintMirrorWSTicket,
@@ -54,18 +52,15 @@ import {
   setPhoneKeyboardMode,
   startMirrorSession,
   stopMirrorSession,
-  type MirrorCameraInfo,
   type MirrorStatus,
   type ReversePortMapping,
 } from '../mirrorApi';
 import { MirrorAudioPlayer } from '../mirrorAudio';
 import { createMirrorRenderer, type MirrorRenderer } from '../mirrorRenderer';
 import { WorkspaceDeviceSelect } from './WorkspaceDeviceSelect';
-import {
-  MIRROR_DROP_DIR,
-  mirrorDestLabel,
-  normalizeMirrorSendDest,
-} from '../mirrorUpload';
+import { MirrorSettingsPanel } from './MirrorSettingsPanel';
+import { QUALITY_PRESETS, SETTINGS_STORAGE_KEY, loadMirrorPrefs, type MirrorPrefs } from '../mirrorSettings';
+import { mirrorDestLabel, normalizeMirrorSendDest } from '../mirrorUpload';
 import type { AndroidDevice } from '../types';
 
 interface MirrorPanelProps {
@@ -73,108 +68,6 @@ interface MirrorPanelProps {
   devices?: AndroidDevice[];
   onSelectDevice?: (serial: string) => void;
   onError: (message: string, code?: string) => void;
-}
-
-const QUALITY_PRESETS = [
-  { id: 'text', label: 'Sharp Text (native · 30 fps)', max_size: 0, max_fps: 30, bit_rate: 16_000_000 },
-  { id: 'motion', label: 'Smooth Motion (native · 60 fps)', max_size: 0, max_fps: 60, bit_rate: 20_000_000 },
-  { id: 'balanced', label: 'Balanced (1600p · 45 fps)', max_size: 1600, max_fps: 45, bit_rate: 10_000_000 },
-  { id: 'eco', label: 'Low Bandwidth (1080p · 30 fps)', max_size: 1080, max_fps: 30, bit_rate: 4_000_000 },
-] as const;
-
-const SEND_DESTINATIONS = [
-  { path: MIRROR_DROP_DIR, label: 'USBMode folder (Internal storage)' },
-  { path: '/storage/emulated/0/DCIM/Camera', label: 'Camera (Gallery / TikTok)' },
-  { path: '/storage/emulated/0/Download', label: 'Download' },
-  { path: '/storage/emulated/0/Pictures', label: 'Pictures' },
-  { path: '/storage/emulated/0/Movies', label: 'Movies' },
-] as const;
-
-const SETTINGS_STORAGE_KEY = 'usbmode.mirror.settings.v1';
-
-interface MirrorPrefs {
-  qualityId: (typeof QUALITY_PRESETS)[number]['id'];
-  sharpness: number;
-  videoSource: 'display' | 'camera';
-  cameraID: string;
-  cameraSize: string;
-  cameraFPS: number;
-  audioEnabled: boolean;
-  clipboardSync: boolean;
-  stayAwake: boolean;
-  screenOff: boolean;
-  showTouches: boolean;
-  showSoftwareKeyboard: boolean;
-  scrollSensitivity: number;
-  invertScroll: boolean;
-  sendDest: string;
-}
-
-const DEFAULT_PREFS: MirrorPrefs = {
-  qualityId: 'text',
-  sharpness: 0.35,
-  videoSource: 'display',
-  cameraID: '',
-  cameraSize: '1280x720',
-  cameraFPS: 30,
-  audioEnabled: true,
-  clipboardSync: false,
-  stayAwake: true,
-  screenOff: false,
-  showTouches: false,
-  showSoftwareKeyboard: true,
-  scrollSensitivity: 1.0,
-  invertScroll: false,
-  sendDest: MIRROR_DROP_DIR,
-};
-
-function loadMirrorPrefs(): MirrorPrefs {
-  try {
-    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_PREFS;
-    const p = JSON.parse(raw) as Partial<Omit<MirrorPrefs, 'qualityId'>> & { qualityId?: string };
-    const migratedQuality =
-      p.qualityId === 'native' ? 'text' : p.qualityId;
-    return {
-      qualityId:
-        migratedQuality === 'text' ||
-        migratedQuality === 'motion' ||
-        migratedQuality === 'balanced' ||
-        migratedQuality === 'eco'
-          ? migratedQuality
-          : DEFAULT_PREFS.qualityId,
-      sharpness:
-        typeof p.sharpness === 'number' && p.sharpness >= 0 && p.sharpness <= 1
-          ? p.sharpness
-          : DEFAULT_PREFS.sharpness,
-      videoSource: p.videoSource === 'camera' ? 'camera' : 'display',
-      cameraID: typeof p.cameraID === 'string' ? p.cameraID : '',
-      cameraSize: typeof p.cameraSize === 'string' && /^\d+x\d+$/.test(p.cameraSize) ? p.cameraSize : '1280x720',
-      cameraFPS: p.cameraFPS === 60 ? 60 : 30,
-      audioEnabled:
-        typeof p.audioEnabled === 'boolean' ? p.audioEnabled : DEFAULT_PREFS.audioEnabled,
-      clipboardSync:
-        typeof p.clipboardSync === 'boolean' ? p.clipboardSync : DEFAULT_PREFS.clipboardSync,
-      stayAwake: typeof p.stayAwake === 'boolean' ? p.stayAwake : DEFAULT_PREFS.stayAwake,
-      screenOff: typeof p.screenOff === 'boolean' ? p.screenOff : DEFAULT_PREFS.screenOff,
-      showTouches: typeof p.showTouches === 'boolean' ? p.showTouches : DEFAULT_PREFS.showTouches,
-      showSoftwareKeyboard:
-        typeof p.showSoftwareKeyboard === 'boolean'
-          ? p.showSoftwareKeyboard
-          : DEFAULT_PREFS.showSoftwareKeyboard,
-      scrollSensitivity:
-        typeof p.scrollSensitivity === 'number' && p.scrollSensitivity >= 0.5 && p.scrollSensitivity <= 3.0
-          ? p.scrollSensitivity
-          : DEFAULT_PREFS.scrollSensitivity,
-      invertScroll: typeof p.invertScroll === 'boolean' ? p.invertScroll : DEFAULT_PREFS.invertScroll,
-      sendDest:
-        typeof p.sendDest === 'string' && p.sendDest.startsWith('/storage/emulated/0/')
-          ? normalizeMirrorSendDest(p.sendDest)
-          : DEFAULT_PREFS.sendDest,
-    };
-  } catch {
-    return DEFAULT_PREFS;
-  }
 }
 
 const SPECIAL_KEYCODES: Record<string, number> = {
@@ -205,8 +98,6 @@ export function MirrorPanel({ device, devices = [], onSelectDevice, onError }: M
   const [urlInput, setUrlInput] = useState('http://127.0.0.1:3000');
   const [portInput, setPortInput] = useState('3000');
   const [reversePorts, setReversePorts] = useState<ReversePortMapping[]>([]);
-  const [cameras, setCameras] = useState<MirrorCameraInfo[]>([]);
-  const [camerasLoading, setCamerasLoading] = useState(false);
   const [webCodecsSupported] = useState(
     () => typeof window !== 'undefined' && 'VideoDecoder' in window
   );
@@ -449,26 +340,6 @@ export function MirrorPanel({ device, devices = [], onSelectDevice, onError }: M
     return () => observer.disconnect();
   }, [status.running, theaterMode]);
 
-  // Load phone camera lenses when Camera mode is selected in Settings.
-  useEffect(() => {
-    if (!settingsOpen || prefs.videoSource !== 'camera' || !device) return;
-    let cancelled = false;
-    setCamerasLoading(true);
-    void listMirrorCameras(device.serial)
-      .then((list) => {
-        if (!cancelled) setCameras(list);
-      })
-      .catch(() => {
-        // Camera list is best-effort; user can still start with default lens/facing.
-      })
-      .finally(() => {
-        if (!cancelled) setCamerasLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [settingsOpen, prefs.videoSource, device]);
-
   // Load active reverse ports when Dev Tools panel opens.
   useEffect(() => {
     if (!devToolsOpen || !device) return;
@@ -580,7 +451,6 @@ export function MirrorPanel({ device, devices = [], onSelectDevice, onError }: M
     setStarting(true);
     try {
       const preset = QUALITY_PRESETS.find((q) => q.id === prefs.qualityId) ?? QUALITY_PRESETS[0];
-      const isCamera = prefs.videoSource === 'camera';
       const st = await startMirrorSession({
         serial: device.serial,
         max_size: preset.max_size,
@@ -588,16 +458,8 @@ export function MirrorPanel({ device, devices = [], onSelectDevice, onError }: M
         bit_rate: preset.bit_rate,
         stay_awake: prefs.stayAwake,
         show_touches: prefs.showTouches,
-        audio: isCamera ? false : prefs.audioEnabled,
+        audio: prefs.audioEnabled,
         clipboard_sync: prefs.clipboardSync,
-        ...(isCamera
-          ? {
-              video_source: 'camera' as const,
-              camera_id: prefs.cameraID || undefined,
-              camera_size: prefs.cameraSize,
-              camera_fps: prefs.cameraFPS,
-            }
-          : { video_source: 'display' as const }),
       });
       setStatus(st);
       if (st.running) {
@@ -1131,253 +993,17 @@ export function MirrorPanel({ device, devices = [], onSelectDevice, onError }: M
 
         {/* Collapsible Mirror Settings Panel */}
         {settingsOpen && (
-          <div className="subtle-surface mt-3 space-y-2.5 rounded-xl p-3 text-xs">
-            <div className="grid gap-2.5 border-b border-current/10 pb-2.5 sm:grid-cols-2">
-              <label className="flex flex-col gap-1">
-                <span className="font-medium">Source (applies on start)</span>
-                <select
-                  value={prefs.videoSource}
-                  disabled={status.running}
-                  onChange={(e) =>
-                    updatePrefs({ videoSource: e.target.value === 'camera' ? 'camera' : 'display' })
-                  }
-                  className="input-surface rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
-                >
-                  <option value="display">Phone screen (mirror + control)</option>
-                  <option value="camera">Phone camera preview (Android 12+)</option>
-                </select>
-              </label>
-              {prefs.videoSource === 'camera' ? (
-                <label className="flex flex-col gap-1">
-                  <span className="font-medium">
-                    Camera lens {camerasLoading ? '(loading…)' : ''}
-                  </span>
-                  <select
-                    value={prefs.cameraID}
-                    disabled={status.running || camerasLoading}
-                    onChange={(e) => updatePrefs({ cameraID: e.target.value })}
-                    className="input-surface rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
-                  >
-                    <option value="">Default camera (rear if available)</option>
-                    {cameras.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.facing || 'camera'} · id {c.id} {c.active ? `· ${c.active}` : ''}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : (
-              <label className="flex flex-col gap-1">
-                <span className="font-medium">Stream quality (applies on start)</span>
-                <select
-                  value={prefs.qualityId}
-                  disabled={status.running}
-                  onChange={(e) =>
-                    updatePrefs({
-                      qualityId: e.target.value as MirrorPrefs['qualityId'],
-                    })
-                  }
-                  className="input-surface rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
-                >
-                  {QUALITY_PRESETS.map((q) => (
-                    <option key={q.id} value={q.id}>
-                      {q.label} — {q.max_fps} fps / {Math.round(q.bit_rate / 1_000_000)} Mbps
-                    </option>
-                  ))}
-                </select>
-              </label>
-              )}
-
-              {prefs.videoSource === 'camera' && (
-                <label className="flex flex-col gap-1">
-                  <span className="font-medium">Camera resolution / FPS</span>
-                  <div className="flex gap-1.5">
-                    <select
-                      value={prefs.cameraSize}
-                      disabled={status.running}
-                      onChange={(e) => updatePrefs({ cameraSize: e.target.value })}
-                      className="input-surface flex-1 rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
-                    >
-                      <option value="1280x720">720p</option>
-                      <option value="1920x1080">1080p</option>
-                      <option value="3840x2160">4K</option>
-                    </select>
-                    <select
-                      value={prefs.cameraFPS}
-                      disabled={status.running}
-                      onChange={(e) => updatePrefs({ cameraFPS: Number(e.target.value) === 60 ? 60 : 30 })}
-                      className="input-surface rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
-                    >
-                      <option value={30}>30 fps</option>
-                      <option value={60}>60 fps</option>
-                    </select>
-                  </div>
-                </label>
-              )}
-
-              <label className="flex flex-col gap-1">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium">GPU Text Sharpness (CAS)</span>
-                  <span className="text-muted font-mono text-[11px]">
-                    {Math.round(prefs.sharpness * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={prefs.sharpness}
-                  onChange={(e) => {
-                    const v = Number(e.target.value);
-                    updatePrefs({ sharpness: v });
-                    rendererRef.current?.setSharpness(v);
-                  }}
-                  className="accent-emerald-500"
-                />
-              </label>
-            </div>
-
-            <div className="grid gap-2 border-b border-current/10 pb-2.5 sm:grid-cols-2">
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <div>
-                  <p className="font-medium">Forward phone audio to PC</p>
-                  <p className="text-muted text-[10px]">
-                    Android 11+ · raw PCM · mutes phone speaker while active
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={prefs.audioEnabled}
-                  disabled={status.running}
-                  onChange={(e) => updatePrefs({ audioEnabled: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-              </label>
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <div>
-                  <p className="font-medium">Clipboard sync (opt-in)</p>
-                  <p className="text-muted text-[10px]">
-                    Phone copy → PC · send PC clipboard from Mirror window button or ⌘/Ctrl+Shift+V
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={prefs.clipboardSync}
-                  disabled={status.running}
-                  onChange={(e) => updatePrefs({ clipboardSync: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-              </label>
-            </div>
-
-            <div className="grid gap-2.5 sm:grid-cols-2">
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <div>
-                  <p className="font-medium">Stay awake over USB</p>
-                  <p className="text-muted text-[10px]">Prevent phone auto-lock while mirroring</p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={prefs.stayAwake}
-                  disabled={status.running}
-                  onChange={(e) => updatePrefs({ stayAwake: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-              </label>
-
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <div>
-                  <p className="font-medium">Turn physical phone screen off</p>
-                  <p className="text-muted text-[10px]">Saves battery; mirror stays 100% live</p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={prefs.screenOff}
-                  onChange={(e) => handleToggleScreenOff(e.target.checked)}
-                  className="accent-emerald-500"
-                />
-              </label>
-
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <div>
-                  <p className="font-medium">Show touch points on phone</p>
-                  <p className="text-muted text-[10px]">Visual tap indicator for UI demos (applies on start)</p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={prefs.showTouches}
-                  disabled={status.running}
-                  onChange={(e) => updatePrefs({ showTouches: e.target.checked })}
-                  className="accent-emerald-500"
-                />
-              </label>
-
-              <label className="flex cursor-pointer items-center justify-between gap-2">
-                <div>
-                  <p className="inline-flex items-center gap-1 font-medium">
-                    <Keyboard className="h-3 w-3" aria-hidden="true" />
-                    Show on-screen keyboard (IME)
-                  </p>
-                  <p className="text-muted text-[10px]">
-                    On: real mobile UI keyboard • Off: external keyboard mode
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={prefs.showSoftwareKeyboard}
-                  onChange={(e) => void handleToggleSoftwareKeyboard(e.target.checked)}
-                  className="accent-emerald-500"
-                />
-              </label>
-            </div>
-
-            <div className="grid gap-2.5 border-t border-current/10 pt-2.5 sm:grid-cols-2">
-              <label className="flex flex-col gap-1">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium">Scroll sensitivity</span>
-                  <span className="text-muted font-mono text-[11px]">
-                    {prefs.scrollSensitivity.toFixed(1)}×
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={3.0}
-                  step={0.1}
-                  value={prefs.scrollSensitivity}
-                  onChange={(e) => updatePrefs({ scrollSensitivity: Number(e.target.value) })}
-                  className="accent-emerald-500"
-                />
-              </label>
-
-              <div className="flex flex-col justify-between gap-1.5">
-                <label className="flex cursor-pointer items-center justify-between gap-2">
-                  <span className="font-medium">Invert scroll direction</span>
-                  <input
-                    type="checkbox"
-                    checked={prefs.invertScroll}
-                    onChange={(e) => updatePrefs({ invertScroll: e.target.checked })}
-                    className="accent-emerald-500"
-                  />
-                </label>
-                <label className="flex items-center justify-between gap-2">
-                  <span className="font-medium">Send Media folder</span>
-                  <select
-                    value={prefs.sendDest}
-                    onChange={(e) => updatePrefs({ sendDest: e.target.value })}
-                    className="card-surface rounded-md px-2 py-1 text-[11px]"
-                  >
-                    {SEND_DESTINATIONS.map((d) => (
-                      <option key={d.path} value={d.path}>
-                        {d.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            </div>
-          </div>
+          <MirrorSettingsPanel
+            prefs={prefs}
+            running={status.running}
+            onUpdatePrefs={updatePrefs}
+            onSharpness={(v) => {
+              updatePrefs({ sharpness: v });
+              rendererRef.current?.setSharpness(v);
+            }}
+            onToggleScreenOff={(off) => void handleToggleScreenOff(off)}
+            onToggleSoftwareKeyboard={(show) => void handleToggleSoftwareKeyboard(show)}
+          />
         )}
 
         {/* Collapsible Real-Device Dev Tools Panel */}

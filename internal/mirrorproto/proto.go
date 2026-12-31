@@ -33,6 +33,9 @@ const (
 	TypeSetDisplayPower   byte = 10
 	TypeRotateDevice      byte = 11
 	TypeResetVideo        byte = 17
+	TypeCameraSetTorch    byte = 18
+	TypeCameraZoomIn      byte = 19
+	TypeCameraZoomOut     byte = 20
 	TypeScanFile          byte = 22
 
 	// scrcpy v5.2 device message types (DeviceMessage.java), sent from server to client on control socket.
@@ -280,6 +283,21 @@ func EncodeScroll(x, y int32, screenW, screenH uint16, hScroll, vScroll float32,
 	binary.BigEndian.PutUint32(buf[17:21], uint32(buttons))
 	return buf
 }
+
+// EncodeCameraSetTorch encodes TYPE_CAMERA_SET_TORCH (2 bytes).
+func EncodeCameraSetTorch(on bool) []byte {
+	v := byte(0)
+	if on {
+		v = 1
+	}
+	return []byte{TypeCameraSetTorch, v}
+}
+
+// EncodeCameraZoomIn encodes TYPE_CAMERA_ZOOM_IN (1 byte).
+func EncodeCameraZoomIn() []byte { return []byte{TypeCameraZoomIn} }
+
+// EncodeCameraZoomOut encodes TYPE_CAMERA_ZOOM_OUT (1 byte).
+func EncodeCameraZoomOut() []byte { return []byte{TypeCameraZoomOut} }
 
 // EncodeBackOrScreenOn encodes a scrcpy TYPE_BACK_OR_SCREEN_ON control message (2 bytes).
 func EncodeBackOrScreenOn(action byte) []byte {

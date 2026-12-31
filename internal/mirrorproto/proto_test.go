@@ -124,6 +124,15 @@ func TestClipboardAudioAndStartAppEncoders(t *testing.T) {
 	if binary.BigEndian.Uint32(set[10:14]) != uint32(len("hello ✓")) || string(set[14:]) != "hello ✓" {
 		t.Fatalf("unexpected clipboard payload: %q", set[14:])
 	}
+	if got := EncodeCameraZoomIn(); !bytes.Equal(got, []byte{TypeCameraZoomIn}) {
+		t.Fatalf("EncodeCameraZoomIn = %x", got)
+	}
+	if got := EncodeCameraZoomOut(); !bytes.Equal(got, []byte{TypeCameraZoomOut}) {
+		t.Fatalf("EncodeCameraZoomOut = %x", got)
+	}
+	if got := EncodeCameraSetTorch(true); !bytes.Equal(got, []byte{TypeCameraSetTorch, 1}) {
+		t.Fatalf("EncodeCameraSetTorch = %x", got)
+	}
 	start, err := EncodeStartApp("com.zhiliaoapp.musically")
 	if err != nil || start[0] != 16 || int(start[1]) != len("com.zhiliaoapp.musically") || string(start[2:]) != "com.zhiliaoapp.musically" {
 		t.Fatalf("EncodeStartApp = %x, %v", start, err)

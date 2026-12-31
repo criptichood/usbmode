@@ -1,5 +1,6 @@
 import { RefreshCw, ShieldCheck, Smartphone, Usb } from 'lucide-react';
 import type { AndroidDevice } from '../types';
+import { CustomSelect } from './CustomSelect';
 
 interface DeviceCardProps {
   devices: AndroidDevice[];
@@ -89,22 +90,19 @@ export function DeviceCard({
         <div className="space-y-2.5">
           {devices.length > 1 && (
             <div>
-              <label htmlFor="device-select" className="sr-only">
-                Select Android Device
-              </label>
-              <select
-                id="device-select"
+              <CustomSelect
                 value={active.serial}
                 disabled={disabled}
-                onChange={(e) => onSelectSerial(e.target.value)}
-                className="subtle-surface w-full rounded-xl px-3 py-2 text-xs font-medium"
-              >
-                {devices.map((d) => (
-                  <option key={d.serial} value={d.serial}>
-                    {d.model || d.serial} ({d.state})
-                  </option>
-                ))}
-              </select>
+                ariaLabel="Select Android Device"
+                className="w-full"
+                buttonClassName="rounded-xl px-3 py-2 text-xs"
+                onChange={onSelectSerial}
+                options={devices.map((d) => ({
+                  value: d.serial,
+                  label: `${d.model || d.serial} (${d.state})`,
+                  hint: d.serial,
+                }))}
+              />
             </div>
           )}
 
