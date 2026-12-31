@@ -1,4 +1,4 @@
-export type MirrorWSFrameKind = 1 | 2 | 3 | 4;
+export type MirrorWSFrameKind = 1 | 2 | 3 | 4 | 5 | 6;
 
 export interface ParsedMirrorWSFrame {
   kind: MirrorWSFrameKind;
@@ -14,6 +14,8 @@ export interface ParsedMirrorWSFrame {
  * - 2 (Config):   [2, payload...]
  * - 3 (KeyFrame): [3, ptsUs(u64), payload...]
  * - 4 (Delta):    [4, ptsUs(u64), payload...]
+ * - 5 (Audio):    [5, pcm_s16le...]   (48 kHz stereo raw PCM)
+ * - 6 (Clipboard):[6, utf8 text...]
  */
 export function parseMirrorWSFrame(buf: ArrayBuffer): ParsedMirrorWSFrame | null {
   const bytes = new Uint8Array(buf);
@@ -43,6 +45,9 @@ export function parseMirrorWSFrame(buf: ArrayBuffer): ParsedMirrorWSFrame | null
       ptsUs: hi * 0x1_0000_0000 + lo,
       data: bytes.subarray(9),
     };
+  }
+  if (kind === 5 || kind === 6) {
+    return { kind, data: bytes.subarray(1) };
   }
   return null;
 }

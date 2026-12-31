@@ -28,10 +28,32 @@ const (
 	TypeInjectTouchEvent  byte = 2
 	TypeInjectScrollEvent byte = 3
 	TypeBackOrScreenOn    byte = 4
+	TypeGetClipboard      byte = 8
+	TypeSetClipboard      byte = 9
 	TypeSetDisplayPower   byte = 10
 	TypeRotateDevice      byte = 11
 	TypeResetVideo        byte = 17
 	TypeScanFile          byte = 22
+
+	// scrcpy v5.2 device message types (DeviceMessage.java), sent from server to client on control socket.
+	DeviceMessageClipboard    byte = 0
+	DeviceMessageAckClipboard byte = 1
+	DeviceMessageUhidOutput   byte = 2
+
+	// Audio codec IDs (scrcpy AudioCodec.java).
+	AudioCodecRaw uint32 = 0x00726177 // "\x00raw"
+	// Stream codec ID disabled/configuration error values (Streamer.writeDisableStream).
+	CodecDisabled    uint32 = 0
+	CodecConfigError uint32 = 1
+
+	// WebSocket frame kinds extended beyond scrcpy video packets.
+	WSKindAudio     byte = 5
+	WSKindClipboard byte = 6
+
+	// MaxAudioPacketBytes limits a single raw PCM packet (1024 samples * 2ch * 2 bytes = 4096 typical).
+	MaxAudioPacketBytes = 256 * 1024
+	// MaxClipboardBytes matches scrcpy ControlMessageReader CLIPBOARD_TEXT_MAX_LENGTH (256 KiB - header).
+	MaxClipboardBytes = (1 << 18) - 14
 
 	// Android MotionEvent / KeyEvent actions.
 	ActionDown byte = 0
@@ -180,6 +202,41 @@ func EncodeText(text string) ([]byte, error) {
 	return buf, nil
 }
 
+// EncodeGetClipboard encodes TYPE_GET_CLIPBOARD (2 bytes). copyKey: 0 none, 1 copy, 2 cut.
+func EncodeGetClipboard(copyKey byte) []byte {
+	return []byte{TypeGetClipboard, copyKey}
+}
+
+// EncodeSetClipboard encodes TYPE_SET_CLIPBOARD: type + sequence(8) + paste(1) + len(4) + UTF-8 text.
+func EncodeSetClipboard(sequence uint64, text string, paste bool) ([]byte, error) {
+	b := []byte(text)
+	if len(b) > MaxClipboardBytes {
+		b = b[:MaxClipboardBytes]
+	}
+	buf := make([]byte, 14+len(b))
+	buf[0] = TypeSetClipboard
+	binary.BigEndian.PutUint64(buf[1:9], sequence)
+	if paste {
+		buf[9] = 1
+	}
+	binary.BigEndian.PutUint32(buf[10:14], uint32(len(b)))
+	copy(buf[14:], b)
+	return buf, nil
+}
+
+// EncodeStartApp encodes TYPE_START_APP (1-byte length prefix + UTF-8 package/component name).
+func EncodeStartApp(name string) ([]byte, error) {
+	b := []byte(name)
+	if len(b) == 0 || len(b) > 255 {
+		return nil, errors.New("start app name must be 1..255 bytes")
+	}
+	buf := make([]byte, 2+len(b))
+	buf[0] = 16 // TYPE_START_APP
+	buf[1] = byte(len(b))
+	copy(buf[2:], b)
+	return buf, nil
+}
+
 // EncodeTouch encodes a scrcpy TYPE_INJECT_TOUCH_EVENT control message (32 bytes).
 func EncodeTouch(action byte, pointerID int64, x, y int32, screenW, screenH uint16, pressure float32, actionButton, buttons int32) []byte {
 	if x < 0 {
@@ -255,6 +312,56 @@ func EncodeScanFile(remotePath string) ([]byte, error) {
 	binary.BigEndian.PutUint32(buf[1:5], uint32(len(b)))
 	copy(buf[5:], b)
 	return buf, nil
+}
+
+// ReadAudioHandshake reads the 4-byte audio codec ID from scrcpy-server's audio socket.
+func ReadAudioHandshake(r io.Reader) (uint32, error) {
+	var buf [4]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return 0, fmt.Errorf("read audio codec header: %w", err)
+	}
+	return binary.BigEndian.Uint32(buf[:]), nil
+}
+
+// ReadAudioPacket reads one scrcpy audio packet (12-byte header + payload) from the audio socket.
+func ReadAudioPacket(r io.Reader) ([]byte, error) {
+	var hdr [12]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	flags := binary.BigEndian.Uint64(hdr[0:8])
+	// Config packets are not expected for raw PCM; skip them if an encoder emits one.
+	size := binary.BigEndian.Uint32(hdr[8:12])
+	if size > MaxAudioPacketBytes {
+		return nil, fmt.Errorf("audio packet size %d exceeds max %d", size, MaxAudioPacketBytes)
+	}
+	data := make([]byte, size)
+	if size > 0 {
+		if _, err := io.ReadFull(r, data); err != nil {
+			return nil, err
+		}
+	}
+	if flags&PacketFlagConfig != 0 {
+		return []byte{}, nil
+	}
+	return data, nil
+}
+
+// EncodeWSAudioFrame builds a binary WebSocket frame carrying raw PCM audio: [5, pcm...].
+func EncodeWSAudioFrame(pcm []byte) []byte {
+	out := make([]byte, 1+len(pcm))
+	out[0] = WSKindAudio
+	copy(out[1:], pcm)
+	return out
+}
+
+// EncodeWSClipboardFrame builds a binary WebSocket frame carrying UTF-8 clipboard text: [6, text...].
+func EncodeWSClipboardFrame(text string) []byte {
+	b := []byte(text)
+	out := make([]byte, 1+len(b))
+	out[0] = WSKindClipboard
+	copy(out[1:], b)
+	return out
 }
 
 // EncodeWSFrame builds the compact binary WebSocket frame sent from usbmode-mirror-helper to the UI:

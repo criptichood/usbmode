@@ -30,7 +30,7 @@ type Stack struct {
 }
 
 // Start opens the OS virtual network card, attaches gVisor netstack, and configures OS routes/DNS.
-func Start(session *yamux.Session, tracker *metrics.Tracker, tunName string, mtu int) (*Stack, error) {
+func Start(session *yamux.Session, tracker *metrics.Tracker, tunName string, mtu int, dnsServers []string) (*Stack, error) {
 	if err := osnet.CheckPrivileges(); err != nil {
 		return nil, err
 	}
@@ -65,6 +65,7 @@ func Start(session *yamux.Session, tracker *metrics.Tracker, tunName string, mtu
 	routes, err := osnet.ConfigureTUN(osnet.Config{
 		InterfaceName: ifaceName,
 		MTU:           mtu,
+		DNSServers:    dnsServers,
 	})
 	if err != nil {
 		netStk.Close()

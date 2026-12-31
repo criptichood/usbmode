@@ -151,6 +151,28 @@ export async function copyPngToNativeClipboard(pngBase64: string): Promise<void>
   await tauriInvoke<void>('copy_png_to_clipboard', { pngBase64 });
 }
 
+export async function writeDesktopClipboardText(text: string): Promise<void> {
+  if (isTauriRuntime()) {
+    await tauriInvoke<void>('write_clipboard_text', { text });
+    return;
+  }
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  throw new Error('Desktop clipboard is unavailable in this environment.');
+}
+
+export async function readDesktopClipboardText(): Promise<string> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<string>('read_clipboard_text');
+  }
+  if (navigator.clipboard?.readText) {
+    return navigator.clipboard.readText();
+  }
+  return '';
+}
+
 export async function savePngToNativePath(path: string, pngBase64: string): Promise<string> {
   if (!isTauriRuntime()) return path;
   return tauriInvoke<string>('save_png_bytes', { path, pngBase64 });

@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"os/exec"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -23,28 +24,62 @@ import (
 
 // StartConfig controls how a scrcpy-server mirroring session is launched.
 type StartConfig struct {
-	Serial      string `json:"serial"`
-	MaxSize     int    `json:"max_size"`
-	MaxFPS      int    `json:"max_fps"`
-	BitRate     int    `json:"bit_rate"`
-	StayAwake   *bool  `json:"stay_awake"`
-	ShowTouches bool   `json:"show_touches"`
+	Serial        string `json:"serial"`
+	MaxSize       int    `json:"max_size"`
+	MaxFPS        int    `json:"max_fps"`
+	BitRate       int    `json:"bit_rate"`
+	StayAwake     *bool  `json:"stay_awake"`
+	ShowTouches   bool   `json:"show_touches"`
+	Audio         *bool  `json:"audio,omitempty"`
+	ClipboardSync *bool  `json:"clipboard_sync,omitempty"`
+	// Camera mode (video_source=camera, Android 12+). Empty values mean screen mirroring.
+	VideoSource     string `json:"video_source,omitempty"`
+	CameraID        string `json:"camera_id,omitempty"`
+	CameraFacing    string `json:"camera_facing,omitempty"`
+	CameraSize      string `json:"camera_size,omitempty"`
+	CameraFPS       int    `json:"camera_fps,omitempty"`
+	CameraAR        string `json:"camera_ar,omitempty"`
+	CameraHighSpeed bool   `json:"camera_high_speed,omitempty"`
+	CameraTorch     bool   `json:"camera_torch,omitempty"`
 }
 
 // Status describes the current mirroring state exposed to the UI.
 type Status struct {
-	Running     bool   `json:"running"`
-	Serial      string `json:"serial,omitempty"`
-	DeviceName  string `json:"device_name,omitempty"`
-	Width       uint32 `json:"width,omitempty"`
-	Height      uint32 `json:"height,omitempty"`
-	MaxSize     int    `json:"max_size,omitempty"`
-	MaxFPS      int    `json:"max_fps,omitempty"`
-	BitRate     int    `json:"bit_rate,omitempty"`
-	StayAwake   bool   `json:"stay_awake"`
-	ShowTouches bool   `json:"show_touches"`
-	Error       string `json:"error,omitempty"`
-	Warning     string `json:"warning,omitempty"`
+	Running       bool   `json:"running"`
+	Serial        string `json:"serial,omitempty"`
+	DeviceName    string `json:"device_name,omitempty"`
+	Width         uint32 `json:"width,omitempty"`
+	Height        uint32 `json:"height,omitempty"`
+	MaxSize       int    `json:"max_size,omitempty"`
+	MaxFPS        int    `json:"max_fps,omitempty"`
+	BitRate       int    `json:"bit_rate,omitempty"`
+	StayAwake     bool   `json:"stay_awake"`
+	ShowTouches   bool   `json:"show_touches"`
+	Audio         bool   `json:"audio,omitempty"`
+	ClipboardSync bool   `json:"clipboard_sync,omitempty"`
+	VideoSource   string `json:"video_source,omitempty"`
+	CameraID      string `json:"camera_id,omitempty"`
+	CameraFacing  string `json:"camera_facing,omitempty"`
+	CameraSize    string `json:"camera_size,omitempty"`
+	CameraFPS     int    `json:"camera_fps,omitempty"`
+	Error         string `json:"error,omitempty"`
+	Warning       string `json:"warning,omitempty"`
+}
+
+// AppInfo describes an installed launchable Android app for the quick launcher.
+type AppInfo struct {
+	Package string `json:"package"`
+	Name    string `json:"name"`
+	System  bool   `json:"system,omitempty"`
+}
+
+// CameraInfo describes an Android camera lens and its supported capture sizes.
+type CameraInfo struct {
+	ID     string   `json:"id"`
+	Facing string   `json:"facing"`
+	Active string   `json:"active,omitempty"`
+	FPS    string   `json:"fps,omitempty"`
+	Sizes  []string `json:"sizes,omitempty"`
 }
 
 // ReversePort describes an active `adb reverse tcp:<port> tcp:<port>` mapping.
@@ -54,20 +89,28 @@ type ReversePort struct {
 }
 
 type activeSession struct {
-	seq         uint64
-	serial      string
-	deviceName  string
-	maxSize     int
-	maxFPS      int
-	bitRate     int
-	stayAwake   bool
-	showTouches bool
-	localPort   int
-	cmd         *exec.Cmd
-	videoConn   net.Conn
-	controlConn net.Conn
-	ctrlMu      sync.Mutex
-	cancel      context.CancelFunc
+	seq           uint64
+	serial        string
+	deviceName    string
+	maxSize       int
+	maxFPS        int
+	bitRate       int
+	stayAwake     bool
+	showTouches   bool
+	audio         bool
+	clipboardSync bool
+	videoSource   string
+	cameraID      string
+	cameraFacing  string
+	cameraSize    string
+	cameraFPS     int
+	localPort     int
+	cmd           *exec.Cmd
+	videoConn     net.Conn
+	audioConn     net.Conn
+	controlConn   net.Conn
+	ctrlMu        sync.Mutex
+	cancel        context.CancelFunc
 
 	frameMu     sync.RWMutex
 	width       uint32
@@ -84,6 +127,9 @@ func (s *activeSession) close() {
 	if s.videoConn != nil {
 		_ = s.videoConn.Close()
 	}
+	if s.audioConn != nil {
+		_ = s.audioConn.Close()
+	}
 	if s.controlConn != nil {
 		_ = s.controlConn.Close()
 	}
@@ -93,7 +139,8 @@ func (s *activeSession) close() {
 }
 
 type subscriber struct {
-	ch chan []byte
+	ch      chan []byte
+	audioCh chan []byte
 }
 
 // Manager owns the unprivileged Android screen-mirroring session lifecycle.
@@ -149,36 +196,43 @@ func (m *Manager) Status() Status {
 	w, h := s.width, s.height
 	s.frameMu.RUnlock()
 	return Status{
-		Running:     true,
-		Serial:      s.serial,
-		DeviceName:  s.deviceName,
-		Width:       w,
-		Height:      h,
-		MaxSize:     s.maxSize,
-		MaxFPS:      s.maxFPS,
-		BitRate:     s.bitRate,
-		StayAwake:   s.stayAwake,
-		ShowTouches: s.showTouches,
-		Error:       m.lastError,
-		Warning:     m.lastWarn,
+		Running:       true,
+		Serial:        s.serial,
+		DeviceName:    s.deviceName,
+		Width:         w,
+		Height:        h,
+		MaxSize:       s.maxSize,
+		MaxFPS:        s.maxFPS,
+		BitRate:       s.bitRate,
+		StayAwake:     s.stayAwake,
+		ShowTouches:   s.showTouches,
+		Audio:         s.audio,
+		ClipboardSync: s.clipboardSync,
+		VideoSource:   s.videoSource,
+		CameraID:      s.cameraID,
+		CameraFacing:  s.cameraFacing,
+		CameraSize:    s.cameraSize,
+		CameraFPS:     s.cameraFPS,
+		Error:         m.lastError,
+		Warning:       m.lastWarn,
 	}
 }
 
 func normalizeConfig(cfg StartConfig) (maxSize, maxFPS, bitRate int, stayAwake bool) {
-	// Default 1280px longest edge (crisp 576x1280 on 1080x2400 phones) @ 45fps / 6Mbps:
-	// ~2x sharper than 720p while keeping WebCodecs 2D canvas decoding buttery smooth with zero lag.
+	// Default max_size=0 streams the phone's full native resolution (e.g. 1080x2400).
+	// 30fps + 16Mbps allocates far more bits per frame to small text than 60fps/12Mbps
+	// (see docs/MIRROR_CLARITY_PLAN.md); clients can opt into the 60fps Motion preset.
 	maxSize = cfg.MaxSize
-	if maxSize == 0 {
-		maxSize = 1280
-	}
-	if maxSize < 320 {
+	if maxSize < 0 {
+		maxSize = 0
+	} else if maxSize > 0 && maxSize < 320 {
 		maxSize = 320
 	} else if maxSize > 2560 {
 		maxSize = 2560
 	}
 	maxFPS = cfg.MaxFPS
 	if maxFPS == 0 {
-		maxFPS = 45
+		maxFPS = 30
 	}
 	if maxFPS < 15 {
 		maxFPS = 15
@@ -187,7 +241,7 @@ func normalizeConfig(cfg StartConfig) (maxSize, maxFPS, bitRate int, stayAwake b
 	}
 	bitRate = cfg.BitRate
 	if bitRate == 0 {
-		bitRate = 6_000_000
+		bitRate = 16_000_000
 	}
 	if bitRate < 1_000_000 {
 		bitRate = 1_000_000
@@ -249,6 +303,25 @@ func (m *Manager) Start(ctx context.Context, cfg StartConfig) (Status, error) {
 		return m.Status(), err
 	}
 	maxSize, maxFPS, bitRate, stayAwake := normalizeConfig(cfg)
+	audioEnabled := true
+	if cfg.Audio != nil {
+		audioEnabled = *cfg.Audio
+	}
+	clipboardSync := false
+	if cfg.ClipboardSync != nil {
+		clipboardSync = *cfg.ClipboardSync
+	}
+	videoSource := strings.ToLower(strings.TrimSpace(cfg.VideoSource))
+	if videoSource == "" {
+		videoSource = "display"
+	}
+	if videoSource != "display" && videoSource != "camera" {
+		return m.Status(), fmt.Errorf("unsupported video_source %q", cfg.VideoSource)
+	}
+	if videoSource == "camera" {
+		// Camera capture has no display audio stream.
+		audioEnabled = false
+	}
 
 	socketName := "scrcpy_" + scid
 	localPort, err := client.ForwardAbstract(ctx, targetSerial, socketName)
@@ -258,16 +331,42 @@ func (m *Manager) Start(ctx context.Context, cfg StartConfig) (Status, error) {
 	}
 
 	sessCtx, sessCancel := context.WithCancel(context.Background())
+	audioArgs := "audio=false"
+	if audioEnabled {
+		audioArgs = "audio=true audio_codec=raw audio_source=output"
+	}
+	cameraArgs := ""
+	if videoSource == "camera" {
+		cameraArgs = " video_source=camera camera_high_speed=" + fmt.Sprintf("%t", cfg.CameraHighSpeed) +
+			" camera_torch=" + fmt.Sprintf("%t", cfg.CameraTorch)
+		if id := strings.TrimSpace(cfg.CameraID); id != "" {
+			cameraArgs += " camera_id=" + id
+		} else if facing := strings.TrimSpace(cfg.CameraFacing); facing != "" {
+			cameraArgs += " camera_facing=" + facing
+		}
+		if size := strings.TrimSpace(cfg.CameraSize); size != "" {
+			cameraArgs += " camera_size=" + size
+		}
+		if cfg.CameraFPS > 0 {
+			cameraArgs += fmt.Sprintf(" camera_fps=%d", cfg.CameraFPS)
+		}
+		if ar := strings.TrimSpace(cfg.CameraAR); ar != "" {
+			cameraArgs += " camera_ar=" + ar
+		}
+	}
 	shellCmd := fmt.Sprintf(
-		"CLASSPATH=%s app_process / com.genymobile.scrcpy.Server %s scid=%s tunnel_forward=true audio=false video=true control=true video_codec=h264 video_codec_options=i-frame-interval=1 max_size=%d max_fps=%d video_bit_rate=%d stay_awake=%t show_touches=%t clipboard_autosync=false cleanup=true power_on=true",
+		"CLASSPATH=%s app_process / com.genymobile.scrcpy.Server %s scid=%s tunnel_forward=true %s video=true control=true video_codec=h264 video_codec_options=i-frame-interval=1 max_size=%d max_fps=%d video_bit_rate=%d stay_awake=%t show_touches=%t clipboard_autosync=%t cleanup=true power_on=true%s",
 		mirrorbin.RemoteServerPath,
 		mirrorbin.ScrcpyVersion,
 		scid,
+		audioArgs,
 		maxSize,
 		maxFPS,
 		bitRate,
 		stayAwake,
 		cfg.ShowTouches,
+		clipboardSync,
+		cameraArgs,
 	)
 
 	cmd, err := client.NewDeviceCommand(sessCtx, targetSerial, "shell", shellCmd)
@@ -322,11 +421,10 @@ func (m *Manager) Start(ctx context.Context, cfg StartConfig) (Status, error) {
 		_ = cmd.Wait()
 	}()
 
-	// Dial video socket (wait for 1 dummy byte), then dial control socket BEFORE reading
-	// device/codec metadata — scrcpy-server blocks on accepting controlSocket before writing
-	// the 64-byte device name and 4-byte codec header onto videoSocket.
+	// Dial video socket (wait for 1 dummy byte), then audio (if enabled) and control sockets
+	// BEFORE reading device/codec metadata — scrcpy-server accepts sockets in that order.
 	addr := fmt.Sprintf("127.0.0.1:%d", localPort)
-	videoConn, controlConn, hs, err := dialScrcpyConnections(ctx, addr)
+	videoConn, audioConn, controlConn, hs, _, err := dialScrcpyConnections(ctx, addr, audioEnabled)
 	if err != nil {
 		sessCancel()
 		_ = cmd.Process.Kill()
@@ -336,19 +434,27 @@ func (m *Manager) Start(ctx context.Context, cfg StartConfig) (Status, error) {
 	}
 
 	sess := &activeSession{
-		seq:         seq,
-		serial:      targetSerial,
-		deviceName:  hs.DeviceName,
-		maxSize:     maxSize,
-		maxFPS:      maxFPS,
-		bitRate:     bitRate,
-		stayAwake:   stayAwake,
-		showTouches: cfg.ShowTouches,
-		localPort:   localPort,
-		cmd:         cmd,
-		videoConn:   videoConn,
-		controlConn: controlConn,
-		cancel:      sessCancel,
+		seq:           seq,
+		serial:        targetSerial,
+		deviceName:    hs.DeviceName,
+		maxSize:       maxSize,
+		maxFPS:        maxFPS,
+		bitRate:       bitRate,
+		stayAwake:     stayAwake,
+		showTouches:   cfg.ShowTouches,
+		audio:         audioConn != nil,
+		clipboardSync: clipboardSync,
+		videoSource:   videoSource,
+		cameraID:      cfg.CameraID,
+		cameraFacing:  cfg.CameraFacing,
+		cameraSize:    cfg.CameraSize,
+		cameraFPS:     cfg.CameraFPS,
+		localPort:     localPort,
+		cmd:           cmd,
+		videoConn:     videoConn,
+		audioConn:     audioConn,
+		controlConn:   controlConn,
+		cancel:        sessCancel,
 	}
 
 	m.mu.Lock()
@@ -365,22 +471,26 @@ func (m *Manager) Start(ctx context.Context, cfg StartConfig) (Status, error) {
 	go func() {
 		defer m.wg.Done()
 		defer client.RemoveForward(targetSerial, localPort)
-		// Drain server->client DeviceMessages on controlConn so its socket buffer never stalls.
-		go func() { _, _ = io.Copy(io.Discard, sess.controlConn) }()
+		if sess.controlConn != nil {
+			go m.readControlLoop(sess)
+		}
+		if sess.audioConn != nil {
+			go m.readAudioLoop(sess)
+		}
 		m.readVideoLoop(sess)
 	}()
 
 	return m.Status(), nil
 }
 
-func dialScrcpyConnections(ctx context.Context, addr string) (net.Conn, net.Conn, mirrorproto.VideoHandshake, error) {
+func dialScrcpyConnections(ctx context.Context, addr string, audio bool) (net.Conn, net.Conn, net.Conn, mirrorproto.VideoHandshake, uint32, error) {
 	deadline := time.Now().Add(6 * time.Second)
 	var lastErr error
 	var videoConn net.Conn
 
 	for time.Now().Before(deadline) {
 		if ctx.Err() != nil {
-			return nil, nil, mirrorproto.VideoHandshake{}, ctx.Err()
+			return nil, nil, nil, mirrorproto.VideoHandshake{}, 0, ctx.Err()
 		}
 		conn, err := net.DialTimeout("tcp", addr, 600*time.Millisecond)
 		if err != nil {
@@ -407,7 +517,17 @@ func dialScrcpyConnections(ctx context.Context, addr string) (net.Conn, net.Conn
 		if lastErr == nil {
 			lastErr = errors.New("timed out waiting for scrcpy-server video socket")
 		}
-		return nil, nil, mirrorproto.VideoHandshake{}, lastErr
+		return nil, nil, nil, mirrorproto.VideoHandshake{}, 0, lastErr
+	}
+
+	var audioConn net.Conn
+	if audio {
+		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			_ = videoConn.Close()
+			return nil, nil, nil, mirrorproto.VideoHandshake{}, 0, fmt.Errorf("dial audio socket: %w", err)
+		}
+		audioConn = conn
 	}
 
 	// Now connect controlSocket so scrcpy-server completes DesktopConnection.open()
@@ -415,7 +535,10 @@ func dialScrcpyConnections(ctx context.Context, addr string) (net.Conn, net.Conn
 	controlConn, err := net.DialTimeout("tcp", addr, 3*time.Second)
 	if err != nil {
 		_ = videoConn.Close()
-		return nil, nil, mirrorproto.VideoHandshake{}, fmt.Errorf("dial control socket: %w", err)
+		if audioConn != nil {
+			_ = audioConn.Close()
+		}
+		return nil, nil, nil, mirrorproto.VideoHandshake{}, 0, fmt.Errorf("dial control socket: %w", err)
 	}
 
 	_ = videoConn.SetReadDeadline(time.Now().Add(4 * time.Second))
@@ -423,10 +546,116 @@ func dialScrcpyConnections(ctx context.Context, addr string) (net.Conn, net.Conn
 	_ = videoConn.SetReadDeadline(time.Time{})
 	if err != nil {
 		_ = videoConn.Close()
+		if audioConn != nil {
+			_ = audioConn.Close()
+		}
 		_ = controlConn.Close()
-		return nil, nil, mirrorproto.VideoHandshake{}, err
+		return nil, nil, nil, mirrorproto.VideoHandshake{}, 0, err
 	}
-	return videoConn, controlConn, hs, nil
+
+	var audioCodec uint32
+	if audioConn != nil {
+		_ = audioConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		audioCodec, err = mirrorproto.ReadAudioHandshake(audioConn)
+		_ = audioConn.SetReadDeadline(time.Time{})
+		if err != nil || (audioCodec != mirrorproto.AudioCodecRaw && audioCodec != mirrorproto.CodecDisabled && audioCodec != mirrorproto.CodecConfigError) {
+			if err != nil {
+				log.Printf("[mirror] audio unavailable: %v", err)
+			} else {
+				log.Printf("[mirror] unexpected audio codec 0x%08x; continuing video-only", audioCodec)
+			}
+			_ = audioConn.Close()
+			audioConn = nil
+			audioCodec = 0
+		} else if audioCodec != mirrorproto.AudioCodecRaw {
+			log.Printf("[mirror] audio disabled/codec error (0x%08x); continuing video-only", audioCodec)
+			_ = audioConn.Close()
+			audioConn = nil
+		}
+	}
+	return videoConn, audioConn, controlConn, hs, audioCodec, nil
+}
+
+// readControlLoop parses scrcpy DeviceMessages (clipboard updates, acks, UHID output) from the control socket.
+func (m *Manager) readControlLoop(sess *activeSession) {
+	r := bufio.NewReader(sess.controlConn)
+	for {
+		typ, err := r.ReadByte()
+		if err != nil {
+			return
+		}
+		switch typ {
+		case mirrorproto.DeviceMessageClipboard:
+			var lenBuf [4]byte
+			if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+				return
+			}
+			n := binary.BigEndian.Uint32(lenBuf[:])
+			if n > 256*1024 {
+				return
+			}
+			text := make([]byte, n)
+			if n > 0 {
+				if _, err := io.ReadFull(r, text); err != nil {
+					return
+				}
+			}
+			m.broadcastFrame(mirrorproto.EncodeWSClipboardFrame(string(text)), true)
+		case mirrorproto.DeviceMessageAckClipboard:
+			var seq [8]byte
+			if _, err := io.ReadFull(r, seq[:]); err != nil {
+				return
+			}
+		case mirrorproto.DeviceMessageUhidOutput:
+			var hdr [4]byte
+			if _, err := io.ReadFull(r, hdr[:]); err != nil {
+				return
+			}
+			size := int(binary.BigEndian.Uint16(hdr[2:4]))
+			if size < 0 || size > 64*1024 {
+				return
+			}
+			if _, err := io.CopyN(io.Discard, r, int64(size)); err != nil {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+// readAudioLoop forwards raw PCM (s16le, 48 kHz, stereo) packets from scrcpy-server.
+func (m *Manager) readAudioLoop(sess *activeSession) {
+	for {
+		pcm, err := mirrorproto.ReadAudioPacket(sess.audioConn)
+		if err != nil {
+			return
+		}
+		if len(pcm) == 0 {
+			continue
+		}
+		m.broadcastAudio(mirrorproto.EncodeWSAudioFrame(pcm))
+	}
+}
+
+func (m *Manager) broadcastAudio(frame []byte) {
+	m.subMu.Lock()
+	defer m.subMu.Unlock()
+	for sub := range m.subscribers {
+		select {
+		case sub.audioCh <- frame:
+		default:
+			// Keep latency low: drop the oldest queued audio chunk, then enqueue the newest.
+			select {
+			case <-sub.audioCh:
+			default:
+			}
+			select {
+			case sub.audioCh <- frame:
+			default:
+			}
+		}
+	}
 }
 
 func (m *Manager) watchServerOutput(seq uint64, r io.Reader) {
@@ -512,8 +741,8 @@ func (m *Manager) broadcastFrame(frame []byte, critical bool) {
 
 // SubscribeFrames attaches a WebSocket consumer and immediately seeds it with the latest
 // session dimensions, H.264 SPS/PPS config, and keyframe if a session is running.
-func (m *Manager) SubscribeFrames() (<-chan []byte, func()) {
-	sub := &subscriber{ch: make(chan []byte, 32)}
+func (m *Manager) SubscribeFrames() (<-chan []byte, <-chan []byte, func()) {
+	sub := &subscriber{ch: make(chan []byte, 32), audioCh: make(chan []byte, 64)}
 	m.mu.Lock()
 	sess := m.session
 	m.mu.Unlock()
@@ -540,10 +769,11 @@ func (m *Manager) SubscribeFrames() (<-chan []byte, func()) {
 		if _, ok := m.subscribers[sub]; ok {
 			delete(m.subscribers, sub)
 			close(sub.ch)
+			close(sub.audioCh)
 		}
 		m.subMu.Unlock()
 	}
-	return sub.ch, unsub
+	return sub.ch, sub.audioCh, unsub
 }
 
 // VideoDimensions returns the authoritative video width and height reported by scrcpy-server.
@@ -599,6 +829,188 @@ func (m *Manager) Close() {
 		sess.close()
 	}
 	m.wg.Wait()
+}
+
+var appPackageRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$`)
+
+// ensureServerPushed uploads the embedded scrcpy-server binary to /data/local/tmp if missing.
+func (m *Manager) ensureServerPushed(ctx context.Context, client *adb.Client, serial string) error {
+	serverBytes, err := mirrorbin.ServerBinary()
+	if err != nil {
+		return err
+	}
+	pushCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return client.PushRemoteBinary(pushCtx, serial, mirrorbin.RemoteServerPath, serverBytes)
+}
+
+// ListApps returns launchable apps with human-readable labels for the quick launcher.
+func (m *Manager) ListApps(ctx context.Context, serial string) ([]AppInfo, error) {
+	client, err := adb.NewClient(m.adbPath)
+	if err != nil {
+		return nil, err
+	}
+	target, err := resolveTargetSerial(ctx, client, serial)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.ensureServerPushed(ctx, client, target); err != nil {
+		return nil, err
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	cmdStr := fmt.Sprintf("CLASSPATH=%s app_process / com.genymobile.scrcpy.Server %s list_apps=true cleanup=true",
+		mirrorbin.RemoteServerPath, mirrorbin.ScrcpyVersion)
+	out, err := client.ShellOutput(listCtx, target, cmdStr)
+	if err != nil {
+		return nil, fmt.Errorf("list Android apps: %w", err)
+	}
+	apps := parseAppList(out)
+	if len(apps) == 0 {
+		return nil, errors.New("no launchable Android apps found")
+	}
+	return apps, nil
+}
+
+func parseAppList(raw string) []AppInfo {
+	var apps []AppInfo
+	seen := make(map[string]struct{})
+	lines := strings.Split(raw, "\n")
+	pendingName := ""
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "[server]") || strings.HasPrefix(trimmed, "List of apps") {
+			continue
+		}
+		isEntry := strings.HasPrefix(strings.TrimLeft(line, " "), "- ") || strings.HasPrefix(strings.TrimLeft(line, " "), "* ")
+		if isEntry {
+			system := strings.HasPrefix(strings.TrimLeft(line, " "), "* ")
+			body := strings.TrimSpace(strings.TrimLeft(line, " ")[2:])
+			fields := strings.Fields(body)
+			if len(fields) >= 2 && appPackageRe.MatchString(fields[len(fields)-1]) {
+				pkg := fields[len(fields)-1]
+				name := strings.TrimSpace(strings.TrimSuffix(body, pkg))
+				if name != "" {
+					if _, ok := seen[pkg]; !ok {
+						apps = append(apps, AppInfo{Package: pkg, Name: name, System: system})
+						seen[pkg] = struct{}{}
+					}
+				}
+				pendingName = ""
+			} else {
+				pendingName = body
+			}
+			continue
+		}
+		if pendingName != "" {
+			fields := strings.Fields(trimmed)
+			if len(fields) > 0 && appPackageRe.MatchString(fields[len(fields)-1]) {
+				pkg := fields[len(fields)-1]
+				if _, ok := seen[pkg]; !ok {
+					apps = append(apps, AppInfo{Package: pkg, Name: pendingName})
+					seen[pkg] = struct{}{}
+				}
+				pendingName = ""
+			}
+		}
+	}
+	return apps
+}
+
+// LaunchApp starts an installed app on the phone by package name.
+func (m *Manager) LaunchApp(ctx context.Context, serial, pkg string) error {
+	pkg = strings.TrimSpace(pkg)
+	if !appPackageRe.MatchString(pkg) {
+		return errors.New("invalid Android package name")
+	}
+	client, err := adb.NewClient(m.adbPath)
+	if err != nil {
+		return err
+	}
+	target, err := resolveTargetSerial(ctx, client, serial)
+	if err != nil {
+		return err
+	}
+	launchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := client.ShellOutput(launchCtx, target, fmt.Sprintf("monkey -p %s -c android.intent.category.LAUNCHER 1", pkg))
+	if err != nil {
+		return fmt.Errorf("launch %s: %w (%s)", pkg, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+// ListCameras returns available Android camera lenses and supported capture sizes.
+func (m *Manager) ListCameras(ctx context.Context, serial string) ([]CameraInfo, error) {
+	client, err := adb.NewClient(m.adbPath)
+	if err != nil {
+		return nil, err
+	}
+	target, err := resolveTargetSerial(ctx, client, serial)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.ensureServerPushed(ctx, client, target); err != nil {
+		return nil, err
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmdStr := fmt.Sprintf("CLASSPATH=%s app_process / com.genymobile.scrcpy.Server %s list_cameras=true list_camera_sizes=true cleanup=true",
+		mirrorbin.RemoteServerPath, mirrorbin.ScrcpyVersion)
+	out, err := client.ShellOutput(listCtx, target, cmdStr)
+	if err != nil {
+		return nil, fmt.Errorf("list Android cameras: %w", err)
+	}
+	cams := parseCameraList(out)
+	if len(cams) == 0 {
+		return nil, errors.New("no cameras found (camera capture requires Android 12+)")
+	}
+	return cams, nil
+}
+
+func parseCameraList(raw string) []CameraInfo {
+	var cams []CameraInfo
+	var current *CameraInfo
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if idx := strings.Index(trimmed, "--camera-id="); idx >= 0 {
+			rest := trimmed[idx+len("--camera-id="):]
+			parts := strings.Fields(rest)
+			if len(parts) == 0 {
+				continue
+			}
+			cam := CameraInfo{ID: parts[0]}
+			if i := strings.Index(rest, "("); i >= 0 {
+				meta := strings.TrimSuffix(strings.TrimSpace(rest[i+1:]), ")")
+				fields := strings.Split(meta, ",")
+				for j := range fields {
+					fields[j] = strings.TrimSpace(fields[j])
+				}
+				if len(fields) > 0 {
+					cam.Facing = fields[0]
+				}
+				if len(fields) > 1 && strings.Contains(fields[1], "x") {
+					cam.Active = fields[1]
+				}
+				for _, f := range fields[2:] {
+					if strings.HasPrefix(f, "fps=") {
+						cam.FPS = strings.TrimPrefix(f, "fps=")
+					}
+				}
+			}
+			cams = append(cams, cam)
+			current = &cams[len(cams)-1]
+			continue
+		}
+		if current != nil && strings.HasPrefix(trimmed, "- ") && strings.Contains(trimmed, "x") && !strings.Contains(trimmed, "fps=") {
+			size := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+			if fields := strings.Fields(size); len(fields) > 0 && strings.Contains(fields[0], "x") {
+				size = fields[0]
+			}
+			current.Sizes = append(current.Sizes, size)
+		}
+	}
+	return cams
 }
 
 // ValidateOpenURL enforces strictly http:// or https:// URLs without control characters or whitespace.

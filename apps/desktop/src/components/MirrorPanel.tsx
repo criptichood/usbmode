@@ -26,6 +26,7 @@ import {
 import {
   closeMirrorWindow,
   copyPngToNativeClipboard,
+  createDeviceFolder,
   getErrorCode,
   isTauriRuntime,
   openMirrorWindow,
@@ -33,6 +34,7 @@ import {
   pushLocalPaths,
   savePngToNativePath,
   uploadDeviceFiles,
+  writeDesktopClipboardText,
 } from '../api';
 import {
   MIRROR_WS_URL,
@@ -40,6 +42,7 @@ import {
   captureMirrorScreenshot,
   extractH264CodecString,
   fetchMirrorStatus,
+  listMirrorCameras,
   listReversePorts,
   mapCanvasPointerToDevice,
   mintMirrorWSTicket,
@@ -51,23 +54,36 @@ import {
   setPhoneKeyboardMode,
   startMirrorSession,
   stopMirrorSession,
+  type MirrorCameraInfo,
   type MirrorStatus,
   type ReversePortMapping,
 } from '../mirrorApi';
+import { MirrorAudioPlayer } from '../mirrorAudio';
+import { createMirrorRenderer, type MirrorRenderer } from '../mirrorRenderer';
+import { WorkspaceDeviceSelect } from './WorkspaceDeviceSelect';
+import {
+  MIRROR_DROP_DIR,
+  mirrorDestLabel,
+  normalizeMirrorSendDest,
+} from '../mirrorUpload';
 import type { AndroidDevice } from '../types';
 
 interface MirrorPanelProps {
   device: AndroidDevice | null | undefined;
+  devices?: AndroidDevice[];
+  onSelectDevice?: (serial: string) => void;
   onError: (message: string, code?: string) => void;
 }
 
 const QUALITY_PRESETS = [
-  { id: '480p', label: '480p', max_size: 640, max_fps: 30, bit_rate: 2_000_000 },
-  { id: '720p', label: '720p', max_size: 720, max_fps: 30, bit_rate: 4_000_000 },
-  { id: '1080p', label: '1080p', max_size: 1080, max_fps: 60, bit_rate: 8_000_000 },
+  { id: 'text', label: 'Sharp Text (native · 30 fps)', max_size: 0, max_fps: 30, bit_rate: 16_000_000 },
+  { id: 'motion', label: 'Smooth Motion (native · 60 fps)', max_size: 0, max_fps: 60, bit_rate: 20_000_000 },
+  { id: 'balanced', label: 'Balanced (1600p · 45 fps)', max_size: 1600, max_fps: 45, bit_rate: 10_000_000 },
+  { id: 'eco', label: 'Low Bandwidth (1080p · 30 fps)', max_size: 1080, max_fps: 30, bit_rate: 4_000_000 },
 ] as const;
 
 const SEND_DESTINATIONS = [
+  { path: MIRROR_DROP_DIR, label: 'USBMode folder (Internal storage)' },
   { path: '/storage/emulated/0/DCIM/Camera', label: 'Camera (Gallery / TikTok)' },
   { path: '/storage/emulated/0/Download', label: 'Download' },
   { path: '/storage/emulated/0/Pictures', label: 'Pictures' },
@@ -78,6 +94,13 @@ const SETTINGS_STORAGE_KEY = 'usbmode.mirror.settings.v1';
 
 interface MirrorPrefs {
   qualityId: (typeof QUALITY_PRESETS)[number]['id'];
+  sharpness: number;
+  videoSource: 'display' | 'camera';
+  cameraID: string;
+  cameraSize: string;
+  cameraFPS: number;
+  audioEnabled: boolean;
+  clipboardSync: boolean;
   stayAwake: boolean;
   screenOff: boolean;
   showTouches: boolean;
@@ -88,26 +111,50 @@ interface MirrorPrefs {
 }
 
 const DEFAULT_PREFS: MirrorPrefs = {
-  qualityId: '720p',
+  qualityId: 'text',
+  sharpness: 0.35,
+  videoSource: 'display',
+  cameraID: '',
+  cameraSize: '1280x720',
+  cameraFPS: 30,
+  audioEnabled: true,
+  clipboardSync: false,
   stayAwake: true,
   screenOff: false,
   showTouches: false,
   showSoftwareKeyboard: true,
   scrollSensitivity: 1.0,
   invertScroll: false,
-  sendDest: '/storage/emulated/0/DCIM/Camera',
+  sendDest: MIRROR_DROP_DIR,
 };
 
 function loadMirrorPrefs(): MirrorPrefs {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return DEFAULT_PREFS;
-    const p = JSON.parse(raw) as Partial<MirrorPrefs>;
+    const p = JSON.parse(raw) as Partial<Omit<MirrorPrefs, 'qualityId'>> & { qualityId?: string };
+    const migratedQuality =
+      p.qualityId === 'native' ? 'text' : p.qualityId;
     return {
       qualityId:
-        p.qualityId === '480p' || p.qualityId === '720p' || p.qualityId === '1080p'
-          ? p.qualityId
+        migratedQuality === 'text' ||
+        migratedQuality === 'motion' ||
+        migratedQuality === 'balanced' ||
+        migratedQuality === 'eco'
+          ? migratedQuality
           : DEFAULT_PREFS.qualityId,
+      sharpness:
+        typeof p.sharpness === 'number' && p.sharpness >= 0 && p.sharpness <= 1
+          ? p.sharpness
+          : DEFAULT_PREFS.sharpness,
+      videoSource: p.videoSource === 'camera' ? 'camera' : 'display',
+      cameraID: typeof p.cameraID === 'string' ? p.cameraID : '',
+      cameraSize: typeof p.cameraSize === 'string' && /^\d+x\d+$/.test(p.cameraSize) ? p.cameraSize : '1280x720',
+      cameraFPS: p.cameraFPS === 60 ? 60 : 30,
+      audioEnabled:
+        typeof p.audioEnabled === 'boolean' ? p.audioEnabled : DEFAULT_PREFS.audioEnabled,
+      clipboardSync:
+        typeof p.clipboardSync === 'boolean' ? p.clipboardSync : DEFAULT_PREFS.clipboardSync,
       stayAwake: typeof p.stayAwake === 'boolean' ? p.stayAwake : DEFAULT_PREFS.stayAwake,
       screenOff: typeof p.screenOff === 'boolean' ? p.screenOff : DEFAULT_PREFS.screenOff,
       showTouches: typeof p.showTouches === 'boolean' ? p.showTouches : DEFAULT_PREFS.showTouches,
@@ -122,7 +169,7 @@ function loadMirrorPrefs(): MirrorPrefs {
       invertScroll: typeof p.invertScroll === 'boolean' ? p.invertScroll : DEFAULT_PREFS.invertScroll,
       sendDest:
         typeof p.sendDest === 'string' && p.sendDest.startsWith('/storage/emulated/0/')
-          ? p.sendDest
+          ? normalizeMirrorSendDest(p.sendDest)
           : DEFAULT_PREFS.sendDest,
     };
   } catch {
@@ -144,7 +191,7 @@ const SPECIAL_KEYCODES: Record<string, number> = {
   End: 123,
 };
 
-export function MirrorPanel({ device, onError }: MirrorPanelProps) {
+export function MirrorPanel({ device, devices = [], onSelectDevice, onError }: MirrorPanelProps) {
   const [status, setStatus] = useState<MirrorStatus>({ running: false });
   const [starting, setStarting] = useState(false);
   const [prefs, setPrefs] = useState<MirrorPrefs>(loadMirrorPrefs);
@@ -158,18 +205,24 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
   const [urlInput, setUrlInput] = useState('http://127.0.0.1:3000');
   const [portInput, setPortInput] = useState('3000');
   const [reversePorts, setReversePorts] = useState<ReversePortMapping[]>([]);
+  const [cameras, setCameras] = useState<MirrorCameraInfo[]>([]);
+  const [camerasLoading, setCamerasLoading] = useState(false);
   const [webCodecsSupported] = useState(
     () => typeof window !== 'undefined' && 'VideoDecoder' in window
   );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rendererRef = useRef<MirrorRenderer | null>(null);
+  const audioPlayerRef = useRef<MirrorAudioPlayer | null>(null);
+  const activePointersRef = useRef<Map<number, number>>(new Map());
+  const nextPointerIdRef = useRef(-2);
+  const pinchRef = useRef<{ centerNx: number; centerNy: number; sep: number; timer: ReturnType<typeof setTimeout> | null } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const decoderRef = useRef<VideoDecoder | null>(null);
   const configBytesRef = useRef<Uint8Array | null>(null);
   const decoderConfiguredRef = useRef(false);
   const awaitingKeyFrameRef = useRef(true);
   const hiddenPausedRef = useRef(false);
-  const pointerDownRef = useRef(false);
   const dimsRef = useRef(dims);
   dimsRef.current = dims;
   const deviceRef = useRef(device);
@@ -213,6 +266,18 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
       }
       decoderRef.current = null;
     }
+    if (rendererRef.current) {
+      rendererRef.current.dispose();
+      rendererRef.current = null;
+    }
+    if (pinchRef.current?.timer) clearTimeout(pinchRef.current.timer);
+    pinchRef.current = null;
+    activePointersRef.current.clear();
+    nextPointerIdRef.current = -2;
+    if (audioPlayerRef.current) {
+      audioPlayerRef.current.dispose();
+      audioPlayerRef.current = null;
+    }
     configBytesRef.current = null;
     decoderConfiguredRef.current = false;
     awaitingKeyFrameRef.current = true;
@@ -245,20 +310,20 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
     const ws = new WebSocket(`${MIRROR_WS_URL}?ticket=${encodeURIComponent(ticket)}`);
     ws.binaryType = 'arraybuffer';
     wsRef.current = ws;
+    const audioPlayer = new MirrorAudioPlayer();
+    audioPlayerRef.current = audioPlayer;
 
     const decoder = new VideoDecoder({
       output: (frame: VideoFrame) => {
         const canvas = canvasRef.current;
         if (canvas && !hiddenPausedRef.current) {
-          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-            canvas.width = frame.displayWidth;
-            canvas.height = frame.displayHeight;
+          if (dimsRef.current.w !== frame.displayWidth || dimsRef.current.h !== frame.displayHeight) {
             setDims({ w: frame.displayWidth, h: frame.displayHeight });
           }
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          if (!rendererRef.current) {
+            rendererRef.current = createMirrorRenderer(canvas, prefsRef.current.sharpness);
           }
+          rendererRef.current.render(frame);
         }
         frame.close();
       },
@@ -270,8 +335,12 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
     decoderRef.current = decoder;
 
     ws.onopen = () => {
+      audioPlayer.resume();
       if (prefsRef.current.screenOff) {
         ws.send(JSON.stringify({ type: 'display_power', on: false }));
+      }
+      if (prefsRef.current.clipboardSync) {
+        ws.send(JSON.stringify({ type: 'clipboard_get', copy_key: 0 }));
       }
     };
 
@@ -279,6 +348,22 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
       if (!(ev.data instanceof ArrayBuffer)) return;
       const pkt = parseMirrorWSFrame(ev.data);
       if (!pkt) return;
+
+      if (pkt.kind === 5 && pkt.data) {
+        audioPlayer.pushPcm(pkt.data);
+        return;
+      }
+      if (pkt.kind === 6 && pkt.data) {
+        if (prefsRef.current.clipboardSync) {
+          const text = new TextDecoder().decode(pkt.data);
+          if (text) {
+            void writeDesktopClipboardText(text)
+              .then(() => showToast('Phone clipboard copied to desktop'))
+              .catch(() => {});
+          }
+        }
+        return;
+      }
 
       if (pkt.kind === 1 && pkt.width && pkt.height) {
         setDims({ w: pkt.width, h: pkt.height });
@@ -289,7 +374,11 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
         configBytesRef.current = new Uint8Array(pkt.data);
         const codec = extractH264CodecString(pkt.data);
         try {
-          decoder.configure({ codec, optimizeForLatency: true });
+          decoder.configure({
+            codec,
+            hardwareAcceleration: 'prefer-hardware',
+            optimizeForLatency: true,
+          });
           decoderConfiguredRef.current = true;
           awaitingKeyFrameRef.current = true;
         } catch (err) {
@@ -333,7 +422,7 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
         wsRef.current = null;
       }
     };
-  }, [onError, teardownStream, webCodecsSupported]);
+  }, [onError, showToast, teardownStream, webCodecsSupported]);
 
   // Poll status lightly while running so OEM warnings surface promptly.
   useEffect(() => {
@@ -350,6 +439,35 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
     }, 3000);
     return () => clearInterval(timer);
   }, [status.running, teardownStream]);
+
+  // Redraw the last frame when the inline canvas resizes (including static screens).
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !status.running) return;
+    const observer = new ResizeObserver(() => rendererRef.current?.redraw());
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [status.running, theaterMode]);
+
+  // Load phone camera lenses when Camera mode is selected in Settings.
+  useEffect(() => {
+    if (!settingsOpen || prefs.videoSource !== 'camera' || !device) return;
+    let cancelled = false;
+    setCamerasLoading(true);
+    void listMirrorCameras(device.serial)
+      .then((list) => {
+        if (!cancelled) setCameras(list);
+      })
+      .catch(() => {
+        // Camera list is best-effort; user can still start with default lens/facing.
+      })
+      .finally(() => {
+        if (!cancelled) setCamerasLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsOpen, prefs.videoSource, device]);
 
   // Load active reverse ports when Dev Tools panel opens.
   useEffect(() => {
@@ -372,9 +490,12 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
     async (paths: string[]) => {
       const dev = deviceRef.current;
       if (!dev || dev.state !== 'device' || paths.length === 0) return;
-      const targetDir = prefsRef.current.sendDest;
-      setBusyAction(`Sending ${paths.length} item(s) to phone...`);
+      const targetDir = normalizeMirrorSendDest(prefsRef.current.sendDest);
+      const destLabel = mirrorDestLabel(targetDir);
+      setBusyAction(`Sending ${paths.length} item(s) to ${destLabel}...`);
       try {
+        // Make sure the destination folder exists (e.g. first drop into the USBMode folder).
+        await createDeviceFolder(targetDir, dev.serial).catch(() => {});
         const { uploaded, failed } = await pushLocalPaths(paths, targetDir, dev.serial);
         for (const item of uploaded) {
           if (item.remote_path) {
@@ -383,7 +504,7 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
         }
         if (uploaded.length > 0) {
           showToast(
-            `Sent ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} & indexed in Gallery`
+            `Added ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} to ${destLabel} — ready in Files / Gallery / TikTok`
           );
         }
         if (failed.length > 0) {
@@ -458,13 +579,25 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
     }
     setStarting(true);
     try {
+      const preset = QUALITY_PRESETS.find((q) => q.id === prefs.qualityId) ?? QUALITY_PRESETS[0];
+      const isCamera = prefs.videoSource === 'camera';
       const st = await startMirrorSession({
         serial: device.serial,
-        max_size: 1280,
-        max_fps: 45,
-        bit_rate: 6_000_000,
+        max_size: preset.max_size,
+        max_fps: preset.max_fps,
+        bit_rate: preset.bit_rate,
         stay_awake: prefs.stayAwake,
         show_touches: prefs.showTouches,
+        audio: isCamera ? false : prefs.audioEnabled,
+        clipboard_sync: prefs.clipboardSync,
+        ...(isCamera
+          ? {
+              video_source: 'camera' as const,
+              camera_id: prefs.cameraID || undefined,
+              camera_size: prefs.cameraSize,
+              camera_fps: prefs.cameraFPS,
+            }
+          : { video_source: 'display' as const }),
       });
       setStatus(st);
       if (st.running) {
@@ -574,12 +707,19 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
     setBusyAction('Capturing screenshot...');
     try {
       let blob: Blob | null = null;
-      const canvas = canvasRef.current;
-      if (status.running && canvas && canvas.width > 0 && canvas.height > 0) {
-        blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+      try {
+        blob = await captureMirrorScreenshot(device.serial);
+      } catch {
+        blob = null;
       }
       if (!blob) {
-        blob = await captureMirrorScreenshot(device.serial);
+        const canvas = canvasRef.current;
+        if (status.running && canvas && canvas.width > 0 && canvas.height > 0) {
+          blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+        }
+      }
+      if (!blob) {
+        throw new Error('Could not capture a screenshot from the phone.');
       }
       if (isTauriRuntime()) {
         const b64 = await blobToBase64(blob);
@@ -636,9 +776,12 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
 
   const handleSendFiles = async (files: File[]) => {
     if (!device || files.length === 0 || busyAction) return;
-    setBusyAction(`Sending ${files.length} file(s) to phone...`);
     try {
-      const { uploaded, failed } = await uploadDeviceFiles(files, prefs.sendDest, device.serial);
+      const targetDir = normalizeMirrorSendDest(prefs.sendDest);
+      const destLabel = mirrorDestLabel(targetDir);
+      setBusyAction(`Sending ${files.length} file(s) to ${destLabel}...`);
+      await createDeviceFolder(targetDir, device.serial).catch(() => {});
+      const { uploaded, failed } = await uploadDeviceFiles(files, targetDir, device.serial);
       for (const item of uploaded) {
         if (item.remote_path) {
           await scanDeviceMediaFile(item.remote_path, device.serial);
@@ -646,7 +789,7 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
       }
       if (uploaded.length > 0) {
         showToast(
-          `Sent ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} & indexed in Gallery`
+          `Added ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} to ${destLabel} — ready in Files / Gallery / TikTok`
         );
       }
       if (failed.length > 0) {
@@ -660,7 +803,11 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
     }
   };
 
-  const emitTouch = (action: number, e: React.PointerEvent<HTMLCanvasElement>) => {
+  const emitTouch = (
+    action: number,
+    e: React.PointerEvent<HTMLCanvasElement>,
+    pointerId: number
+  ) => {
     const canvas = canvasRef.current;
     if (!canvas || !status.running) return;
     const { w, h } = dimsRef.current;
@@ -674,33 +821,89 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
       screen_width: w,
       screen_height: h,
       pressure: action === 1 ? 0 : 1,
+      pointer_id: pointerId,
     });
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0 || !status.running) return;
+    audioPlayerRef.current?.resume();
+    if (activePointersRef.current.has(e.pointerId)) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     e.currentTarget.focus();
-    pointerDownRef.current = true;
-    emitTouch(0, e);
+    const pointerId = nextPointerIdRef.current;
+    nextPointerIdRef.current -= 1;
+    if (nextPointerIdRef.current < -90) nextPointerIdRef.current = -2;
+    activePointersRef.current.set(e.pointerId, pointerId);
+    emitTouch(0, e, pointerId);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!pointerDownRef.current || !status.running) return;
-    emitTouch(2, e);
+    if (!status.running) return;
+    const pointerId = activePointersRef.current.get(e.pointerId);
+    if (pointerId === undefined) return;
+    emitTouch(2, e, pointerId);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!pointerDownRef.current) return;
-    pointerDownRef.current = false;
-    emitTouch(1, e);
+    const pointerId = activePointersRef.current.get(e.pointerId);
+    if (pointerId === undefined) return;
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size === 0) nextPointerIdRef.current = -2;
+    emitTouch(1, e, pointerId);
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {}
+  };
+
+  const sendTouchNorm = (action: number, nx: number, ny: number, pointerId: number) => {
+    sendControl({
+      type: 'touch',
+      action,
+      has_norm: true,
+      nx: Math.max(0, Math.min(1, nx)),
+      ny: Math.max(0, Math.min(1, ny)),
+      pressure: action === 1 ? 0 : 1,
+      pointer_id: pointerId,
+    });
+  };
+
+  const pinchAt = (nx: number, ny: number, deltaSep: number) => {
+    let p = pinchRef.current;
+    if (!p) {
+      p = { centerNx: nx, centerNy: ny, sep: 0.05, timer: null };
+      pinchRef.current = p;
+      sendTouchNorm(0, nx - p.sep, ny, -101);
+      sendTouchNorm(0, nx + p.sep, ny, -102);
+    }
+    if (p.timer) clearTimeout(p.timer);
+    p.centerNx = nx;
+    p.centerNy = ny;
+    p.sep = Math.max(0.015, Math.min(0.32, p.sep + deltaSep));
+    sendTouchNorm(2, p.centerNx - p.sep, p.centerNy, -101);
+    sendTouchNorm(2, p.centerNx + p.sep, p.centerNy, -102);
+    p.timer = setTimeout(() => {
+      const cur = pinchRef.current;
+      if (!cur) return;
+      if (cur.timer) clearTimeout(cur.timer);
+      sendTouchNorm(1, cur.centerNx - cur.sep, cur.centerNy, -101);
+      sendTouchNorm(1, cur.centerNx + cur.sep, cur.centerNy, -102);
+      pinchRef.current = null;
+    }, 140);
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas || !status.running) return;
+    const rect = canvas.getBoundingClientRect();
     const { w, h } = dimsRef.current;
-    const pt = mapCanvasPointerToDevice(e.clientX, e.clientY, canvas.getBoundingClientRect(), w, h);
+    if (e.altKey) {
+      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      pinchAt(nx, ny, Math.max(-0.06, Math.min(0.06, -e.deltaY * 0.0014)));
+      return;
+    }
+    const pt = mapCanvasPointerToDevice(e.clientX, e.clientY, rect, w, h);
     if (!pt) return;
     const dir = prefs.invertScroll ? 1 : -1;
     const scale = prefs.scrollSensitivity / 60;
@@ -739,18 +942,47 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
     <section
       className={`relative flex flex-col gap-3 ${dropActive ? 'rounded-2xl ring-2 ring-emerald-500' : ''}`}
       aria-labelledby="mirror-heading"
+      onDragOver={(e) => {
+        if (isTauriRuntime()) return;
+        if (device) {
+          e.preventDefault();
+          if (!busyAction) setDropActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (isTauriRuntime()) return;
+        e.preventDefault();
+        setDropActive(false);
+      }}
+      onDrop={(e) => {
+        if (isTauriRuntime()) return;
+        e.preventDefault();
+        setDropActive(false);
+        const files = Array.from(e.dataTransfer.files || []);
+        if (files.length > 0) void handleSendFiles(files);
+      }}
     >
       {dropActive && (
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-2xl bg-emerald-500/15 backdrop-blur-[2px]">
           <div className="card-surface rounded-xl px-4 py-3 text-center shadow-lg">
             <p className="text-xs font-semibold text-emerald-400">
-              Drop files to send to {prefs.sendDest.replace('/storage/emulated/0/', '')}
+              Drop files to add to {mirrorDestLabel(prefs.sendDest)}
             </p>
             <p className="text-muted mt-0.5 text-[11px]">
-              Original quality + instant Android MediaStore scan
+              Original quality → appears in Files, Gallery &amp; TikTok picker
             </p>
           </div>
         </div>
+      )}
+
+      {devices.length > 1 && onSelectDevice && (
+        <WorkspaceDeviceSelect
+          devices={devices}
+          value={device?.serial}
+          onChange={onSelectDevice}
+          disabled={status.running || starting}
+          label="Mirror device"
+        />
       )}
 
       {/* Header & Controls Card */}
@@ -833,7 +1065,8 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-current/10 pt-2.5">
           <div className="flex items-center gap-1.5">
             <span className="subtle-surface text-muted rounded-lg px-2 py-1 text-[10px] font-medium">
-              Crisp HD • 45 fps
+              {(QUALITY_PRESETS.find((q) => q.id === prefs.qualityId) ?? QUALITY_PRESETS[0]).label} •{' '}
+              {(QUALITY_PRESETS.find((q) => q.id === prefs.qualityId) ?? QUALITY_PRESETS[0]).max_fps} fps
             </span>
             {status.running && (
               <button
@@ -899,6 +1132,145 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
         {/* Collapsible Mirror Settings Panel */}
         {settingsOpen && (
           <div className="subtle-surface mt-3 space-y-2.5 rounded-xl p-3 text-xs">
+            <div className="grid gap-2.5 border-b border-current/10 pb-2.5 sm:grid-cols-2">
+              <label className="flex flex-col gap-1">
+                <span className="font-medium">Source (applies on start)</span>
+                <select
+                  value={prefs.videoSource}
+                  disabled={status.running}
+                  onChange={(e) =>
+                    updatePrefs({ videoSource: e.target.value === 'camera' ? 'camera' : 'display' })
+                  }
+                  className="input-surface rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
+                >
+                  <option value="display">Phone screen (mirror + control)</option>
+                  <option value="camera">Phone camera preview (Android 12+)</option>
+                </select>
+              </label>
+              {prefs.videoSource === 'camera' ? (
+                <label className="flex flex-col gap-1">
+                  <span className="font-medium">
+                    Camera lens {camerasLoading ? '(loading…)' : ''}
+                  </span>
+                  <select
+                    value={prefs.cameraID}
+                    disabled={status.running || camerasLoading}
+                    onChange={(e) => updatePrefs({ cameraID: e.target.value })}
+                    className="input-surface rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
+                  >
+                    <option value="">Default camera (rear if available)</option>
+                    {cameras.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.facing || 'camera'} · id {c.id} {c.active ? `· ${c.active}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+              <label className="flex flex-col gap-1">
+                <span className="font-medium">Stream quality (applies on start)</span>
+                <select
+                  value={prefs.qualityId}
+                  disabled={status.running}
+                  onChange={(e) =>
+                    updatePrefs({
+                      qualityId: e.target.value as MirrorPrefs['qualityId'],
+                    })
+                  }
+                  className="input-surface rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
+                >
+                  {QUALITY_PRESETS.map((q) => (
+                    <option key={q.id} value={q.id}>
+                      {q.label} — {q.max_fps} fps / {Math.round(q.bit_rate / 1_000_000)} Mbps
+                    </option>
+                  ))}
+                </select>
+              </label>
+              )}
+
+              {prefs.videoSource === 'camera' && (
+                <label className="flex flex-col gap-1">
+                  <span className="font-medium">Camera resolution / FPS</span>
+                  <div className="flex gap-1.5">
+                    <select
+                      value={prefs.cameraSize}
+                      disabled={status.running}
+                      onChange={(e) => updatePrefs({ cameraSize: e.target.value })}
+                      className="input-surface flex-1 rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
+                    >
+                      <option value="1280x720">720p</option>
+                      <option value="1920x1080">1080p</option>
+                      <option value="3840x2160">4K</option>
+                    </select>
+                    <select
+                      value={prefs.cameraFPS}
+                      disabled={status.running}
+                      onChange={(e) => updatePrefs({ cameraFPS: Number(e.target.value) === 60 ? 60 : 30 })}
+                      className="input-surface rounded-lg px-2 py-1.5 text-xs disabled:opacity-60"
+                    >
+                      <option value={30}>30 fps</option>
+                      <option value={60}>60 fps</option>
+                    </select>
+                  </div>
+                </label>
+              )}
+
+              <label className="flex flex-col gap-1">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium">GPU Text Sharpness (CAS)</span>
+                  <span className="text-muted font-mono text-[11px]">
+                    {Math.round(prefs.sharpness * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={prefs.sharpness}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    updatePrefs({ sharpness: v });
+                    rendererRef.current?.setSharpness(v);
+                  }}
+                  className="accent-emerald-500"
+                />
+              </label>
+            </div>
+
+            <div className="grid gap-2 border-b border-current/10 pb-2.5 sm:grid-cols-2">
+              <label className="flex cursor-pointer items-center justify-between gap-2">
+                <div>
+                  <p className="font-medium">Forward phone audio to PC</p>
+                  <p className="text-muted text-[10px]">
+                    Android 11+ · raw PCM · mutes phone speaker while active
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.audioEnabled}
+                  disabled={status.running}
+                  onChange={(e) => updatePrefs({ audioEnabled: e.target.checked })}
+                  className="accent-emerald-500"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between gap-2">
+                <div>
+                  <p className="font-medium">Clipboard sync (opt-in)</p>
+                  <p className="text-muted text-[10px]">
+                    Phone copy → PC · send PC clipboard from Mirror window button or ⌘/Ctrl+Shift+V
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={prefs.clipboardSync}
+                  disabled={status.running}
+                  onChange={(e) => updatePrefs({ clipboardSync: e.target.checked })}
+                  className="accent-emerald-500"
+                />
+              </label>
+            </div>
+
             <div className="grid gap-2.5 sm:grid-cols-2">
               <label className="flex cursor-pointer items-center justify-between gap-2">
                 <div>
@@ -1199,10 +1571,20 @@ export function MirrorPanel({ device, onError }: MirrorPanelProps) {
                 onPointerCancel={handlePointerUp}
                 onWheel={handleWheel}
                 onKeyDown={handleKeyDown}
-                className={`max-w-full cursor-pointer rounded-lg object-contain focus:outline-none focus:ring-2 focus:ring-emerald-500/60 ${
-                  theaterMode ? 'max-h-[82vh]' : 'max-h-[65vh]'
-                }`}
-                style={{ touchAction: 'none' }}
+                className="cursor-pointer rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/60"
+                style={{
+                  touchAction: 'none',
+                  width:
+                    dims.w > 0 && dims.h > 0
+                      ? `min(100%, ${Math.round(
+                          (typeof window !== 'undefined' ? window.innerHeight : 800) *
+                            (theaterMode ? 0.82 : 0.65) *
+                            (dims.w / dims.h)
+                        )}px)`
+                      : '100%',
+                  aspectRatio: dims.w > 0 && dims.h > 0 ? `${dims.w} / ${dims.h}` : undefined,
+                  height: 'auto',
+                }}
                 aria-label="Live Android phone screen — click, drag, scroll, or type to control"
               />
             </div>

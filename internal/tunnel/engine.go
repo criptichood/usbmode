@@ -38,6 +38,9 @@ type Config struct {
 	ADBPath    string
 	TUNName    string
 	MTU        int
+	// DNSServers optionally overrides the host DNS configured in TUN mode.
+	// When empty, the phone's active DNS (net.dns1..4) is used with public fallback.
+	DNSServers []string
 }
 
 // Engine manages a live USBMode tunnel between the host and a connected Android phone.
@@ -151,7 +154,11 @@ func Start(ctx context.Context, cfg Config) (*Engine, error) {
 
 	var tunStk *tunstack.Stack
 	if mode == ModeTUN {
-		tunStk, err = tunstack.Start(session, tracker, cfg.TUNName, cfg.MTU)
+		dnsServers := cfg.DNSServers
+		if len(dnsServers) == 0 {
+			dnsServers = client.PhoneDNSServers(ctx, dev.Serial)
+		}
+		tunStk, err = tunstack.Start(session, tracker, cfg.TUNName, cfg.MTU, dnsServers)
 		if err != nil {
 			_ = ln.Close()
 			_ = session.Close()

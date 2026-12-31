@@ -20,6 +20,14 @@ export interface MirrorStatus {
   max_fps?: number;
   bit_rate?: number;
   stay_awake?: boolean;
+  show_touches?: boolean;
+  audio?: boolean;
+  clipboard_sync?: boolean;
+  video_source?: string;
+  camera_id?: string;
+  camera_facing?: string;
+  camera_size?: string;
+  camera_fps?: number;
   error?: string;
   warning?: string;
 }
@@ -31,6 +39,30 @@ export interface MirrorStartOptions {
   bit_rate?: number;
   stay_awake?: boolean;
   show_touches?: boolean;
+  audio?: boolean;
+  clipboard_sync?: boolean;
+  video_source?: 'display' | 'camera';
+  camera_id?: string;
+  camera_facing?: string;
+  camera_size?: string;
+  camera_fps?: number;
+  camera_ar?: string;
+  camera_high_speed?: boolean;
+  camera_torch?: boolean;
+}
+
+export interface MirrorAppInfo {
+  package: string;
+  name: string;
+  system?: boolean;
+}
+
+export interface MirrorCameraInfo {
+  id: string;
+  facing: string;
+  active?: string;
+  fps?: string;
+  sizes?: string[];
 }
 
 export interface ReversePortMapping {
@@ -209,4 +241,60 @@ export async function removeReversePort(port: number, serial?: string): Promise<
   });
   const data = await parseMirrorJson(res, 'Failed to remove forwarded port');
   return Array.isArray(data.ports) ? (data.ports as ReversePortMapping[]) : [];
+}
+
+
+export async function listMirrorApps(serial?: string): Promise<MirrorAppInfo[]> {
+  await ensureMirrorReady();
+  const params = new URLSearchParams();
+  if (serial) params.set('serial', serial);
+  const q = params.toString();
+  const res = await mirrorFetch(`/api/mirror/apps${q ? `?${q}` : ''}`, {
+    headers: await daemonHeaders(),
+    signal: timeoutSignal(30_000),
+  });
+  const data = await parseMirrorJson(res, 'Failed to list phone apps');
+  const raw = Array.isArray(data.apps) ? data.apps : [];
+  return raw
+    .filter((a): a is Record<string, unknown> => Boolean(a) && typeof a === 'object')
+    .map((a) => ({
+      package: typeof a.package === 'string' ? a.package : '',
+      name: typeof a.name === 'string' ? a.name : '',
+      system: a.system === true,
+    }))
+    .filter((a) => a.package.length > 0);
+}
+
+export async function launchMirrorApp(pkg: string, serial?: string): Promise<void> {
+  await ensureMirrorReady();
+  const res = await mirrorFetch('/api/mirror/apps/launch', {
+    method: 'POST',
+    headers: await daemonHeaders({ 'Content-Type': 'application/json' }),
+    signal: timeoutSignal(10_000),
+    body: JSON.stringify({ serial: serial || '', package: pkg }),
+  });
+  await parseMirrorJson(res, 'Failed to open app on phone');
+}
+
+export async function listMirrorCameras(serial?: string): Promise<MirrorCameraInfo[]> {
+  await ensureMirrorReady();
+  const params = new URLSearchParams();
+  if (serial) params.set('serial', serial);
+  const q = params.toString();
+  const res = await mirrorFetch(`/api/mirror/cameras${q ? `?${q}` : ''}`, {
+    headers: await daemonHeaders(),
+    signal: timeoutSignal(25_000),
+  });
+  const data = await parseMirrorJson(res, 'Failed to list phone cameras');
+  const raw = Array.isArray(data.cameras) ? data.cameras : [];
+  return raw
+    .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object')
+    .map((c) => ({
+      id: typeof c.id === 'string' ? c.id : '',
+      facing: typeof c.facing === 'string' ? c.facing : '',
+      active: typeof c.active === 'string' ? c.active : undefined,
+      fps: typeof c.fps === 'string' ? c.fps : undefined,
+      sizes: Array.isArray(c.sizes) ? c.sizes.filter((s): s is string => typeof s === 'string') : [],
+    }))
+    .filter((c) => c.id.length > 0);
 }

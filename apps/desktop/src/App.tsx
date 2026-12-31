@@ -48,6 +48,8 @@ export default function App() {
   const [daemonOffline, setDaemonOffline] = useState(false);
   const [selectedMode, setSelectedMode] = useState<TunnelMode>('tun');
   const [selectedSerial, setSelectedSerial] = useState('');
+  const [filesSerial, setFilesSerial] = useState('');
+  const [mirrorSerial, setMirrorSerial] = useState('');
   const [busy, setBusy] = useState(false);
   const [resettingDaemon, setResettingDaemon] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -150,20 +152,29 @@ export default function App() {
   const devices = Array.isArray(status?.devices) ? status.devices : [];
   const history = Array.isArray(status?.history) ? status.history : [];
 
-  const matchedReadyDevice =
-    devices.find((d) => d.serial === selectedSerial && d.state === 'device') ||
+  const readyDevicesKey = devices
+    .filter((d) => d.state === 'device')
+    .map((d) => `${d.serial}:${d.model}:${d.vpn_active}`)
+    .join('|');
+  const pickReadyDevice = (serial: string) =>
+    devices.find((d) => d.serial === serial && d.state === 'device') ||
     devices.find((d) => d.state === 'device');
 
-  // Stabilize device identity across 1 Hz SSE ticks so FileTransferPanel doesn't churn effects.
+  // Stabilize device identity across 1 Hz SSE ticks so panels don't churn effects.
   const readyDevice = useMemo(
-    () => matchedReadyDevice,
+    () => pickReadyDevice(selectedSerial),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [
-      matchedReadyDevice?.serial,
-      matchedReadyDevice?.state,
-      matchedReadyDevice?.model,
-      matchedReadyDevice?.vpn_active,
-    ]
+    [selectedSerial, readyDevicesKey]
+  );
+  const filesDevice = useMemo(
+    () => pickReadyDevice(filesSerial),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [filesSerial, readyDevicesKey]
+  );
+  const mirrorDevice = useMemo(
+    () => pickReadyDevice(mirrorSerial),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [mirrorSerial, readyDevicesKey]
   );
 
   const handleToggleConnection = async () => {
@@ -476,12 +487,19 @@ export default function App() {
           </PanelErrorBoundary>
         ) : activeView === 'mirror' ? (
           <PanelErrorBoundary name="Screen Mirror">
-            <MirrorPanel device={readyDevice} onError={recordClientError} />
+            <MirrorPanel
+              device={mirrorDevice}
+              devices={devices}
+              onSelectDevice={setMirrorSerial}
+              onError={recordClientError}
+            />
           </PanelErrorBoundary>
         ) : activeView === 'files' ? (
           <PanelErrorBoundary name="File Transfer">
             <FileTransferPanel
-              device={readyDevice}
+              device={filesDevice}
+              devices={devices}
+              onSelectDevice={setFilesSerial}
               onError={recordClientError}
               onActivity={loadLogs}
             />

@@ -580,8 +580,8 @@ fn open_mirror_window(
     };
     tauri::WebviewWindowBuilder::new(&app, "mirror", tauri::WebviewUrl::App(query.into()))
         .title("USBMode Mirror")
-        .inner_size(406.0, 790.0)
-        .min_inner_size(280.0, 480.0)
+        .inner_size(480.0, 960.0)
+        .min_inner_size(280.0, 320.0)
         .decorations(false)
         .transparent(true)
         .shadow(false)
@@ -595,8 +595,8 @@ fn open_mirror_window(
 #[tauri::command]
 fn resize_mirror_window(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("mirror") {
-        let clamped_w = width.clamp(280.0, 1400.0);
-        let clamped_h = height.clamp(320.0, 1100.0);
+        let clamped_w = width.clamp(280.0, 1800.0);
+        let clamped_h = height.clamp(300.0, 1400.0);
         w.set_size(tauri::LogicalSize::new(clamped_w, clamped_h))
             .map_err(|e| format!("Failed to resize mirror window: {}", e))?;
     }
@@ -733,6 +733,165 @@ async fn copy_png_to_clipboard(png_base64: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn write_clipboard_text(text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let mut child = Command::new("/usr/bin/pbcopy")
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed to start pbcopy: {}", e))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(text.as_bytes())
+                    .map_err(|e| format!("Failed to write clipboard: {}", e))?;
+            }
+            let status = child.wait().map_err(|e| format!("pbcopy failed: {}", e))?;
+            if !status.success() {
+                return Err("macOS clipboard write failed".into());
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let wl = Command::new("wl-copy")
+                .stdin(Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    child.wait()
+                })
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if wl {
+                return Ok(());
+            }
+            let xclip = Command::new("xclip")
+                .args(["-selection", "clipboard"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    child.wait()
+                })
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if xclip {
+                return Ok(());
+            }
+            return Err("Install wl-clipboard or xclip to sync clipboard text".into());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let tmp = std::env::temp_dir().join(format!(
+                "usbmode-clipboard-{}-{}.txt",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            fs::write(&tmp, text.as_bytes())
+                .map_err(|e| format!("Failed to stage clipboard text: {}", e))?;
+            let escaped = escape_ps_single_quoted(&tmp.to_string_lossy())?;
+            let script = format!(
+                "Set-Clipboard -Value ([System.IO.File]::ReadAllText('{}', [System.Text.Encoding]::UTF8))",
+                escaped
+            );
+            let encoded = encode_powershell_utf16le_base64(&script);
+            let status = Command::new("powershell.exe")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Failed to write clipboard on Windows: {}", e))?;
+            let _ = fs::remove_file(&tmp);
+            if !status.success() {
+                return Err("Windows clipboard write failed".into());
+            }
+            return Ok(());
+        }
+        #[allow(unreachable_code)]
+        Err("Native clipboard text sync is not supported on this OS".into())
+    })
+    .await
+    .map_err(|e| format!("Clipboard task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn read_clipboard_text() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let out = Command::new("/usr/bin/pbpaste")
+                .output()
+                .map_err(|e| format!("Failed to run pbpaste: {}", e))?;
+            if !out.status.success() {
+                return Err("macOS clipboard read failed".into());
+            }
+            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(out) = Command::new("wl-paste").args(["--no-newline"]).output() {
+                if out.status.success() {
+                    return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+                }
+            }
+            if let Ok(out) = Command::new("xclip")
+                .args(["-selection", "clipboard", "-o"])
+                .output()
+            {
+                if out.status.success() {
+                    return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+                }
+            }
+            return Err("Install wl-clipboard or xclip to read clipboard text".into());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            let tmp = std::env::temp_dir().join(format!(
+                "usbmode-clipboard-read-{}-{}.txt",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let escaped = escape_ps_single_quoted(&tmp.to_string_lossy())?;
+            let script = format!(
+                "[System.IO.File]::WriteAllText('{}', [string](Get-Clipboard -Raw), [System.Text.Encoding]::UTF8)",
+                escaped
+            );
+            let encoded = encode_powershell_utf16le_base64(&script);
+            let status = Command::new("powershell.exe")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Failed to read clipboard on Windows: {}", e))?;
+            let result = if status.success() {
+                fs::read_to_string(&tmp).map_err(|e| format!("Failed to read clipboard temp file: {}", e))
+            } else {
+                Err("Windows clipboard read failed".into())
+            };
+            let _ = fs::remove_file(&tmp);
+            return result;
+        }
+        #[allow(unreachable_code)]
+        Err("Native clipboard text sync is not supported on this OS".into())
+    })
+    .await
+    .map_err(|e| format!("Clipboard task failed: {}", e))?
+}
+
+#[tauri::command]
 async fn save_png_bytes(path: String, png_base64: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let bytes = decode_base64_std(&png_base64)?;
@@ -777,32 +936,53 @@ fn wait_for_daemon_down(timeout_ms: u64) -> bool {
     !daemon_tcp_open()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const UNIX_KILL_DAEMON_BY_PORT: &str = r#"for p in $(lsof -nP -t -iTCP:47192 -sTCP:LISTEN 2>/dev/null || true); do c=$(ps -p "$p" -o comm= 2>/dev/null || true); case "$c" in *usbmode-daemon*) kill -TERM "$p" 2>/dev/null || true;; esac; done; sleep 0.4; for p in $(lsof -nP -t -iTCP:47192 -sTCP:LISTEN 2>/dev/null || true); do c=$(ps -p "$p" -o comm= 2>/dev/null || true); case "$c" in *usbmode-daemon*) kill -KILL "$p" 2>/dev/null || true;; esac; done; sleep 0.1;"#;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_kill_daemon_script() -> &'static str {
+    "$pids = @(Get-NetTCPConnection -LocalPort 47192 -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique); foreach ($p in $pids) { $proc = Get-Process -Id $p -ErrorAction SilentlyContinue; if ($proc -and $proc.ProcessName -eq 'usbmode-daemon') { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue } }"
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn terminate_stale_user_daemon() {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let _ = Command::new("/usr/bin/pkill")
-            .args(["-TERM", "-x", "usbmode-daemon"])
-            .status();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = Command::new("taskkill.exe")
-            .args(["/IM", "usbmode-daemon.exe", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
+    let _ = Command::new("/bin/sh")
+        .args(["-c", UNIX_KILL_DAEMON_BY_PORT])
+        .status();
+}
+
+#[cfg(target_os = "windows")]
+fn terminate_stale_user_daemon() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            windows_kill_daemon_script(),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn terminate_stale_user_daemon() {}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn build_windows_elevated_encoded_command(script: &str) -> String {
+    let encoded_inner = encode_powershell_utf16le_base64(script);
+    format!(
+        "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-EncodedCommand','{}' -Verb RunAs -WindowStyle Hidden -Wait",
+        encoded_inner
+    )
 }
 
 fn terminate_elevated_stale_daemon() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let shell_cmd = "/usr/bin/pkill -TERM -x usbmode-daemon 2>/dev/null || true; sleep 0.4; /usr/bin/pkill -KILL -x usbmode-daemon 2>/dev/null || true";
-        let applescript = format!(
-            "do shell script \"{}\" with administrator privileges",
-            shell_cmd
-        );
+        let applescript = build_macos_applescript_shell_command(UNIX_KILL_DAEMON_BY_PORT)?;
         let status = Command::new("/usr/bin/osascript")
             .arg("-e")
             .arg(&applescript)
@@ -815,9 +995,8 @@ fn terminate_elevated_stale_daemon() -> Result<(), String> {
 
     #[cfg(target_os = "linux")]
     {
-        let shell_cmd = "pkill -TERM -x usbmode-daemon 2>/dev/null || true; sleep 0.4; pkill -KILL -x usbmode-daemon 2>/dev/null || true";
         let status = Command::new("/usr/bin/pkexec")
-            .args(["/bin/sh", "-c", shell_cmd])
+            .args(["/bin/sh", "-c", UNIX_KILL_DAEMON_BY_PORT])
             .status()
             .map_err(|e| format!("Failed to invoke pkexec: {}", e))?;
         if !status.success() {
@@ -829,9 +1008,9 @@ fn terminate_elevated_stale_daemon() -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let ps_cmd = "Start-Process -FilePath 'taskkill.exe' -ArgumentList '/IM','usbmode-daemon.exe','/F' -Verb RunAs -WindowStyle Hidden -Wait";
+        let ps_cmd = build_windows_elevated_encoded_command(windows_kill_daemon_script());
         let status = Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd])
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
             .creation_flags(CREATE_NO_WINDOW)
             .status()
             .map_err(|e| format!("Failed to invoke Windows UAC prompt: {}", e))?;
@@ -1041,7 +1220,8 @@ fn build_windows_elevate_ps_command(
     parent_pid: &str,
 ) -> Result<String, String> {
     let inner_script = format!(
-        "Stop-Process -Name usbmode-daemon -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 350; Start-Process -FilePath '{}' -ArgumentList '--addr','{}','--token-file','{}','--log-file','{}','--usage-file','{}','--parent-pid','{}' -WindowStyle Hidden",
+        "{} Start-Sleep -Milliseconds 350; Start-Process -FilePath '{}' -ArgumentList '--addr','{}','--token-file','{}','--log-file','{}','--usage-file','{}','--parent-pid','{}' -WindowStyle Hidden",
+        windows_kill_daemon_script(),
         escape_ps_single_quoted(bin)?,
         escape_ps_single_quoted(addr)?,
         escape_ps_single_quoted(token_path)?,
@@ -1049,11 +1229,7 @@ fn build_windows_elevate_ps_command(
         escape_ps_single_quoted(usage_path)?,
         escape_ps_single_quoted(parent_pid)?,
     );
-    let encoded_inner = encode_powershell_utf16le_base64(&inner_script);
-    Ok(format!(
-        "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-WindowStyle','Hidden','-EncodedCommand','{}' -Verb RunAs -WindowStyle Hidden",
-        encoded_inner
-    ))
+    Ok(build_windows_elevated_encoded_command(&inner_script))
 }
 
 fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<String, String> {
@@ -1083,8 +1259,8 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
         // stdout/stderr into world-writable /tmp (daemon opens --log-file with O_NOFOLLOW 0600).
         // Also cleanly terminate any older stuck elevated usbmode-daemon before binding :47192.
         let shell_cmd = format!(
-            "/usr/bin/pkill -TERM -x usbmode-daemon 2>/dev/null || true; sleep 0.4; /usr/bin/pkill -KILL -x usbmode-daemon 2>/dev/null || true; sleep 0.1; SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --usage-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
-            user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, escaped_usage, parent_pid
+            "{} SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --usage-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
+            UNIX_KILL_DAEMON_BY_PORT, user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, escaped_usage, parent_pid
         );
         let applescript = build_macos_applescript_shell_command(&shell_cmd)?;
 
@@ -1108,8 +1284,8 @@ fn elevate_daemon_locked(app: &AppHandle, session: &DaemonSession) -> Result<Str
         let escaped_log = log_path_str.replace('\'', "'\\''");
         let escaped_usage = usage_path_str.replace('\'', "'\\''");
         let shell_cmd = format!(
-            "pkill -TERM -x usbmode-daemon 2>/dev/null || true; sleep 0.4; pkill -KILL -x usbmode-daemon 2>/dev/null || true; sleep 0.1; SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --usage-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
-            user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, escaped_usage, parent_pid
+            "{} SUDO_USER='{}' '{}' --addr '{}' --token-file '{}' --log-file '{}' --usage-file '{}' --parent-pid '{}' </dev/null >/dev/null 2>&1 &",
+            UNIX_KILL_DAEMON_BY_PORT, user, escaped_bin, DAEMON_ADDR, escaped_tok, escaped_log, escaped_usage, parent_pid
         );
         let status = Command::new("/usr/bin/pkexec")
             .arg("/bin/sh")
@@ -1412,6 +1588,8 @@ pub fn run() {
             resize_mirror_window,
             set_mirror_window_always_on_top,
             copy_png_to_clipboard,
+            write_clipboard_text,
+            read_clipboard_text,
             save_png_bytes,
             close_mirror_window,
             reset_daemon,

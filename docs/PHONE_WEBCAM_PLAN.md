@@ -2,7 +2,7 @@
 
 > **Goal:** Turn a USB-connected Android phone's high-quality rear/front camera **and/or microphone** into a live, low-latency **PC webcam & mic** (for Zoom, Google Meet, Teams, OBS, Discord, or direct desktop recording) with **zero phone app installation** and **zero root**.
 >
-> **Status:** Planned (separate from `docs/SCREEN_MIRRORING_PLAN.md` so we can scope OS virtual-camera and virtual-audio driver requirements independently).
+> **Status:** In-app camera list + camera preview implemented (Phase 0/Phase 1 partial). OS-wide virtual webcam/mic drivers require signed native extensions/apps (QUAL-04) and are not yet implemented.
 
 ---
 
@@ -45,23 +45,23 @@ Capturing H.264 video + Opus/PCM mic audio from the phone into USBMode is **easy
 Keep all camera capture inside the **unprivileged** `cmd/usbmode-mirror-helper` (never inside the elevated TUN daemon).
 
 ### Phase 0 — Live Camera Probe & Capability Discovery (Low Effort)
-- [ ] Add `GET /api/camera/list` on `usbmode-mirror-helper` running `scrcpy-server` with `list_cameras=true` & `list_camera_sizes=true` to return available lenses (front, main rear, ultrawide, tele) and supported resolutions/FPS.
-- [ ] Verify Android 12+ detection (clear message on Android ≤ 11).
+- [x] Add `GET /api/mirror/cameras` on `usbmode-mirror-helper` running `scrcpy-server` with `list_cameras=true` & `list_camera_sizes=true` to return available lenses (front, main rear, ultrawide, tele) and supported resolutions/FPS.
+- [~] Android 12+ requirement enforced by scrcpy-server (clear error surfaced from server log); improve explicit UI copy pending.
 
 ### Phase 1 — In-App Camera Preview, Controls & Local Recording (Zero OS Driver Required)
-- [ ] Reuse `internal/mirror` H.264 pipeline with `video_source=camera`, `camera_id`, `camera_size`, `camera_fps`, `camera_ar`.
-- [ ] Add **Camera** mode toggle inside the Phone tab (or dedicated sub-view):
+- [x] Reuse `internal/mirror` H.264 pipeline with `video_source=camera`, `camera_id`, `camera_size`, `camera_fps`.
+- [x] Add **Camera preview** mode inside the Mirror Settings (source selector + lens/resolution/FPS); controls UI partial:
   - Lens picker (Front / Rear Main / Ultrawide), Resolution (`720p` / `1080p` / `4K`), FPS (`30` / `60`), Rotation/Mirror-flip toggle.
   - Live controls: **Torch/Flashlight toggle** (`TYPE_CAMERA_SET_TORCH`), **Zoom In/Out** (`TYPE_CAMERA_ZOOM_IN`/`OUT`), **Snapshot PNG**.
   - Optional local MP4 recording directly on PC (muxed H.264 without re-encoding).
 
 ### Phase 2 — Virtual Webcam & Virtual Mic Output (Per-OS)
 - [ ] **Opt-in Phone Mic as PC Mic add-on (`audio_source=mic`, Android 11+):** Toggleable independently of the camera (stream Opus/PCM audio from phone mic → PipeWire/PulseAudio virtual source on Linux, BlackHole/CoreAudio plugin on macOS, or VB-Cable/virtual endpoint on Windows) with live mute button and input level meter.
-- [ ] **Linux first (fastest):** Decode H.264 → YUYV/NV12 and write to `v4l2loopback` (`/dev/videoN`); immediately usable in Chrome, Meet, Zoom, OBS.
-- [ ] **macOS:**
+- [ ] **Linux first (fastest):** Decode H.264 → YUYV/NV12 and write to `v4l2loopback` (`/dev/videoN`); immediately usable in Chrome, Meet, Zoom, OBS. **Blocked: kernel module/driver setup + per-OS verification.**
+- [ ] **macOS — blocked on Apple Developer ID/notarization (QUAL-04):**
   - *Short-term (before Apple Developer ID):* Provide a one-click **OBS Virtual Camera** bridge (or local stream source) so it works immediately without disabling SIP.
   - *Long-term (after `QUAL-04` Apple Developer signing + notarization):* Ship a signed Swift `CMIOExtension` embedded in `USBMode.app/Contents/Library/SystemExtensions/` reading frames from `usbmode-mirror-helper` via App Group / Mach IPC so `"USBMode Camera"` appears natively in Zoom, Meet, FaceTime, and Chrome.
-- [ ] **Windows:** Implement a Windows 11 Media Foundation virtual camera source (or OBS bridge fallback for Windows 10).
+- [ ] **Windows:** Implement a Windows 11 Media Foundation virtual camera source (or OBS bridge fallback for Windows 10). **Blocked: native COM virtual camera + signing.**
 
 ---
 

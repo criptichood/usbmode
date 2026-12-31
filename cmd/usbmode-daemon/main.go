@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/criptichood/usbmode/internal/daemon"
+	"github.com/criptichood/usbmode/internal/osnet"
 )
 
 const defaultDaemonAddr = "127.0.0.1:47192"
@@ -79,6 +80,9 @@ func main() {
 	usagePath := strings.TrimSpace(*usageFile)
 	if usagePath == "" {
 		usagePath = daemon.DefaultUsagePath()
+	}
+	if osnet.CheckPrivileges() == nil {
+		_ = osnet.HealStaleState()
 	}
 	svc := daemon.NewService(*adbPath, daemon.NewUsageStore(usagePath))
 	defer svc.Close()

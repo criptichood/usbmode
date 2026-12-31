@@ -25,7 +25,7 @@ const (
 	wsOpPing   byte = 0x9
 	wsOpPong   byte = 0xA
 
-	maxIncomingWSFrame = 64 * 1024 // Control JSON messages are tiny
+	maxIncomingWSFrame = 300 * 1024 // Control JSON messages incl. clipboard text (scrcpy limit ~256 KiB)
 )
 
 // WSConn is a minimal, zero-dependency RFC 6455 WebSocket connection over a hijacked HTTP socket.

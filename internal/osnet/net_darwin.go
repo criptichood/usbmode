@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,65 @@ func CheckPrivileges() error {
 		return PrivilegeError{
 			Hint: "run with `sudo ./bin/usbmode connect --mode tun` (or use `--mode proxy` without sudo)",
 		}
+	}
+	return nil
+}
+
+// darwinGlobalBackup snapshots the previous global IPv4/DNS state so teardown can
+// restore the user's network configuration instead of leaving it blank.
+type darwinGlobalBackup struct {
+	PrimaryInterface string
+	PrimaryService   string
+	Router           string
+	DNSServers       []string
+}
+
+var (
+	scutilPrimaryInterfaceRe = regexp.MustCompile(`(?m)^\s*PrimaryInterface\s*:\s*(\S+)`)
+	scutilPrimaryServiceRe   = regexp.MustCompile(`(?m)^\s*PrimaryService\s*:\s*(\S+)`)
+	scutilRouterRe           = regexp.MustCompile(`(?m)^\s*Router\s*:\s*(\S+)`)
+	scutilDNSServerRe        = regexp.MustCompile(`(?m)^\s*\d+\s*:\s*(\S+)`)
+)
+
+func snapshotDarwinGlobalState() darwinGlobalBackup {
+	var b darwinGlobalBackup
+	ipv4 := scutilShow(scutilGlobalIPv4)
+	if m := scutilPrimaryInterfaceRe.FindStringSubmatch(ipv4); len(m) > 1 {
+		b.PrimaryInterface = m[1]
+	}
+	if m := scutilPrimaryServiceRe.FindStringSubmatch(ipv4); len(m) > 1 {
+		b.PrimaryService = m[1]
+	}
+	if m := scutilRouterRe.FindStringSubmatch(ipv4); len(m) > 1 {
+		b.Router = m[1]
+	}
+	dns := scutilShow(scutilGlobalDNS)
+	if strings.Contains(dns, "ServerAddresses") {
+		// Only collect numeric entries after ServerAddresses to avoid unrelated dictionary numbers.
+		if idx := strings.Index(dns, "ServerAddresses"); idx >= 0 {
+			for _, m := range scutilDNSServerRe.FindAllStringSubmatch(dns[idx:], -1) {
+				if len(m) > 1 {
+					b.DNSServers = append(b.DNSServers, m[1])
+				}
+			}
+		}
+	}
+	return b
+}
+
+func (b darwinGlobalBackup) valid() bool {
+	return b.PrimaryInterface != "" || b.PrimaryService != "" || b.Router != "" || len(b.DNSServers) > 0
+}
+
+// HealStaleState removes USBMode-owned scutil keys left behind by a hard-killed daemon.
+// Called on elevated daemon startup before any new tunnel is configured.
+func HealStaleState() error {
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	_ = clearMacOSServiceState()
+	if scutilValueContains(scutilGlobalIPv4, scutilServiceID) {
+		_ = clearMacOSGlobalState()
 	}
 	return nil
 }
@@ -112,6 +172,10 @@ func ConfigureTUN(cfg Config) (*RouteHandle, error) {
 		}
 	}
 
+	// Snapshot the previous global state before USBMode overwrites it, so teardown can
+	// restore the user's original network/DNS instead of deleting it.
+	previousGlobal := snapshotDarwinGlobalState()
+
 	// Clear any stale service keys left behind by an earlier hard-killed daemon before
 	// publishing fresh state so macOS never reads a dangling utun reference.
 	_ = clearMacOSServiceState()
@@ -149,7 +213,11 @@ func ConfigureTUN(cfg Config) (*RouteHandle, error) {
 
 				var errs []string
 				if setGlobal && scutilValueContains(scutilGlobalIPv4, scutilServiceID) {
-					if err := clearMacOSGlobalState(); err != nil {
+					if previousGlobal.valid() && previousGlobal.PrimaryInterface != "" {
+						if err := setMacOSGlobalStateValues(previousGlobal.PrimaryInterface, previousGlobal.PrimaryService, previousGlobal.Router, previousGlobal.DNSServers); err != nil {
+							errs = append(errs, err.Error())
+						}
+					} else if err := clearMacOSGlobalState(); err != nil {
 						errs = append(errs, err.Error())
 					}
 				}
@@ -230,17 +298,31 @@ quit
 }
 
 func setMacOSGlobalState(iface, routerIP string, servers []string) error {
-	script := fmt.Sprintf(`d.init
-d.add PrimaryInterface %s
-d.add PrimaryService %s
-d.add Router %s
-set %s
-d.init
-d.add ServerAddresses * %s
-set %s
-quit
-`, iface, scutilServiceID, routerIP, scutilGlobalIPv4, strings.Join(servers, " "), scutilGlobalDNS)
-	return runScutil(script)
+	return setMacOSGlobalStateValues(iface, scutilServiceID, routerIP, servers)
+}
+
+func setMacOSGlobalStateValues(iface, service, routerIP string, servers []string) error {
+	var b strings.Builder
+	b.WriteString("d.init\n")
+	if iface != "" {
+		b.WriteString("d.add PrimaryInterface " + iface + "\n")
+	}
+	if service != "" {
+		b.WriteString("d.add PrimaryService " + service + "\n")
+	}
+	if routerIP != "" {
+		b.WriteString("d.add Router " + routerIP + "\n")
+	}
+	b.WriteString("set " + scutilGlobalIPv4 + "\n")
+	if len(servers) > 0 {
+		b.WriteString("d.init\n")
+		b.WriteString("d.add ServerAddresses * " + strings.Join(servers, " ") + "\n")
+		b.WriteString("set " + scutilGlobalDNS + "\n")
+	} else {
+		b.WriteString("remove " + scutilGlobalDNS + "\n")
+	}
+	b.WriteString("quit\n")
+	return runScutil(b.String())
 }
 
 func clearMacOSServiceState() error {

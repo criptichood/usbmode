@@ -103,7 +103,7 @@ Why not a custom MediaProjection app? It requires installing a companion APK, an
 ### 3.4 Getting PC files onto the phone (core workflow)
 
 Reuse existing file engine (`internal/adb.PushFile` / upload API):
-- "Send to phone" action in the mirror UI: choose files/folders + destination (`Download`, `DCIM/Camera`, `Pictures`, `Movies`, or current phone folder). Also support drag/drop onto the mirror window as a shortcut for that push.
+- "Send to phone" action in the mirror UI: choose files/folders + destination (default dedicated `USBMode` folder on internal storage, plus `DCIM/Camera`, `Download`, `Pictures`, `Movies`). Drag/drop anywhere on the pop-out Mirror window (or use its Upload button) pushes directly into that folder, creates it if needed, and triggers MediaStore indexing so files appear in Files / Gallery / TikTok's picker.
 - Bytes go PC → adb push → shared storage unchanged (original quality; avoids Telegram/chat compression).
 - **Android-version-aware MediaStore scan:** after pushing media, trigger `adb shell content call --uri content://media --method scan_file --arg <quoted-path>` (Android 10+ / API 29+) with fallback to `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://<quoted-path>` (older Android) so the file immediately appears in Gallery / photo picker / TikTok's upload screen.
 - Then the user operates the phone UI in the mirror: open TikTok → upload → choose file from phone storage/Gallery. This is the reliable path; **direct drag into a third-party app screen is not guaranteed and is out of scope for MVP**.
@@ -149,20 +149,28 @@ Useful for real-device mobile web/UI testing against a local dev server:
 - [x] "Send to phone" file push panel/drag-drop to shared storage + MediaStore scan (`TYPE_SCAN_FILE` + Android 10+ `content call ... scan_file` fallback); reuse upload/push engine.
 - [x] Tests: protocol framing helpers (`internal/mirrorproto`), WebSocket ticket/Origin/URL auth (`internal/mirror`), binary WS frame parsing & coordinate mapping (`apps/desktop/tests/frontend.test.mjs`).
 
+### Phase 2a — Mirror clarity & readability (see `docs/MIRROR_CLARITY_PLAN.md`)
+- [x] In-window zoom/pan (`Fit` / `1:1`, Cmd/Ctrl+wheel, Hand/Alt+drag pan) with crisp zoomed canvas backing and `mirrorView` tests.
+- [x] Sharper downscale renderer (negative LOD bias, mipmaps only when minifying, static-frame redraw on resize/zoom, `preserveDrawingBuffer` disabled, DPR-aware fallback).
+- [x] Text-optimized stream preset (Sharp Text native 30fps/16 Mbps default, Motion 60/20, Balanced, Low Bandwidth) + larger default window.
+- [x] Native full-res screenshot for Copy path. `[~]` on-device A/B tuning + touch mapping check at non-native sizes/zoom still pending.
+- [x] Quick **Text sharpness** control in Mirror window (debug HUD intentionally skipped). Drag/drop or Upload button sends files into the dedicated `USBMode` folder with auto-mkdir + MediaStore scan.
+- [x] **Comfort modes (font scale / virtual DPI / contrast) — intentionally skipped** (user decision: zoom + sharpness + presets preserve true device UI/colors; see `docs/MIRROR_CLARITY_PLAN.md`).
+
 ### Phase 2 — Workflow accelerators (real-device dev & power features)
 - [x] Mirror Settings drawer (persisted): **Physical Screen-Off toggle** (`TYPE_SET_DISPLAY_POWER`), **Scroll sensitivity / Invert scroll**, **Show touches** (`show_touches`), **Software Keyboard (IME) vs External Keyboard** toggle (`show_ime_with_hard_keyboard`), and **Send Media destination** selector.
 - [x] Reverse local dev-server port forwarding (`adb reverse`, explicit port list/remove/cleanup on exit) + validated "Open URL on phone" (`http://`/`https://` only).
 - [x] Expanded Theater View toggle for the mirrored phone screen + quality presets (`480p`/`720p`/`1080p`) + pause decoding when hidden (`visibilitychange`).
-- [ ] Multi-touch/pinch, keyboard shortcut help, quick app launcher optional.
+- [x] Multi-touch pointers + Alt/Option+wheel pinch, keyboard shortcut help overlay, quick app launcher (camera/list apps via scrcpy-server; launch via ADB).
 
 ### Phase 3 — Advanced
-- [ ] Audio forwarding **Phone → PC** (Android 11+, `scrcpy v5.2` `audio=true`, `audio_source=output` for app audio or `audio_source=mic` for phone mic).
+- [x] Audio forwarding **Phone → PC** (Android 11+, raw PCM 48 kHz stereo via scrcpy-server, Web Audio playback with mute control; Audio-only/mic source remains optional).
   - *Note on **PC Mic → Phone** (using PC microphone inside a mirrored Android app):* **Out of scope / platform limitation on non-rooted Android.** Android's `AudioFlinger` does not expose a virtual microphone injection API to `adb shell` (UID 2000) or unprivileged processes; feeding a PC mic into Android requires either Bluetooth HFP (PC acting as a Bluetooth headset), a physical USB-C audio adapter, or a rooted custom Audio HAL.
-- [ ] Optional screen recording to MP4.
-- [ ] Opt-in clipboard sync.
-- [ ] Multi-device handling / mirror-while-tethering bandwidth indicator.
-- [ ] Extraction-ready standalone path if desired (`cmd/usbmode-mirror` reusing `internal/mirror*`).
-- [ ] **Separate upcoming feature:** Phone Camera as PC Webcam — see `docs/PHONE_WEBCAM_PLAN.md`.
+- [x] **Screen recording to MP4 — intentionally skipped** (user decision; screenshot/copy remains).
+- [x] Opt-in **clipboard sync** (default off): phone clipboard → PC when enabled; PC clipboard → phone via side-rail button / Cmd+Ctrl+Shift+V and focus sync. Keyboard typing remains direct input, independent of clipboard.
+- [x] **Multi-device handling**: independent Tether / Files / Mirror device selectors when multiple authorized devices are connected (e.g. one phone tethered, another mirrored/files). Mirror-while-tethering bandwidth indicator remains optional.
+- [~] **Extraction-ready module separation**: mirroring lives in `cmd/usbmode-mirror-helper` + `internal/mirror*` + `apps/desktop/src/mirror*`; no standalone app built (not needed while all work together).
+- [~] **Phone camera**: camera list + in-app camera preview (lens/resolution/fps, Android 12+) implemented in Mirror settings; OS virtual webcam driver/extension remains blocked on code signing/driver work — see `docs/PHONE_WEBCAM_PLAN.md`.
 
 ---
 

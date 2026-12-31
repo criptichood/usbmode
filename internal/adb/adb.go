@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -224,6 +225,29 @@ func (c *Client) GetABI(ctx context.Context, serial string) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(out), nil
+}
+
+// PhoneDNSServers reads Android's advertised DNS servers (net.dns1..4) so TUN mode can
+// configure the host with the phone/VPN's DNS instead of hardcoded public resolvers.
+func (c *Client) PhoneDNSServers(ctx context.Context, serial string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, prop := range []string{"net.dns1", "net.dns2", "net.dns3", "net.dns4"} {
+		raw, err := c.runDevice(ctx, serial, "shell", "getprop", prop)
+		if err != nil {
+			continue
+		}
+		ip := strings.TrimSpace(raw)
+		if ip == "" || net.ParseIP(ip) == nil {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	return out
 }
 
 // HasActiveVPN returns true if Android currently has an active tun0 VPN interface.

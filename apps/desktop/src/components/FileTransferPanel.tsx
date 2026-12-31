@@ -48,18 +48,21 @@ import {
 } from '../transferHistory';
 import type { AndroidDevice, BulkDownloadItem, FileEntry, StorageVolume, TransferResult } from '../types';
 import { DownloadSettingsPanel } from './DownloadSettingsPanel';
+import { WorkspaceDeviceSelect } from './WorkspaceDeviceSelect';
 import { FileTypeIcon } from './FileTypeIcon';
 import { TransferHistoryPanel } from './TransferHistoryPanel';
 
 interface FileTransferPanelProps {
   device?: AndroidDevice;
+  devices?: AndroidDevice[];
+  onSelectDevice?: (serial: string) => void;
   onError: (message: string, code?: string) => void;
   onActivity: () => void;
 }
 
 const DEFAULT_PHONE_ROOT = '/storage/emulated/0';
 
-export function FileTransferPanel({ device, onError, onActivity }: FileTransferPanelProps) {
+export function FileTransferPanel({ device, devices = [], onSelectDevice, onError, onActivity }: FileTransferPanelProps) {
   const [volumes, setVolumes] = useState<StorageVolume[]>([]);
   const [currentPath, setCurrentPath] = useState(DEFAULT_PHONE_ROOT);
   const [defaultDownloadsDir, setDefaultDownloadsDir] = useState('');
@@ -706,6 +709,16 @@ export function FileTransferPanel({ device, onError, onActivity }: FileTransferP
             Target: {humanCurrentLocation}
           </p>
         </div>
+      )}
+
+      {devices.length > 1 && onSelectDevice && (
+        <WorkspaceDeviceSelect
+          devices={devices}
+          value={device.serial}
+          onChange={onSelectDevice}
+          disabled={Boolean(transferring)}
+          label="Files device"
+        />
       )}
 
       {/* Sticky Top Compact Toolbar */}

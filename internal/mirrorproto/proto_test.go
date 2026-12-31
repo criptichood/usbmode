@@ -108,3 +108,47 @@ func TestControlMessageEncoding(t *testing.T) {
 		t.Fatalf("unexpected display power on frame: %v", on)
 	}
 }
+
+func TestClipboardAudioAndStartAppEncoders(t *testing.T) {
+	get := EncodeGetClipboard(1)
+	if got := []byte{0x08, 0x01}; !bytes.Equal(get, got) {
+		t.Fatalf("EncodeGetClipboard = %x, want %x", get, got)
+	}
+	set, err := EncodeSetClipboard(42, "hello ✓", true)
+	if err != nil {
+		t.Fatalf("EncodeSetClipboard: %v", err)
+	}
+	if set[0] != TypeSetClipboard || binary.BigEndian.Uint64(set[1:9]) != 42 || set[9] != 1 {
+		t.Fatalf("unexpected clipboard header: %x", set[:14])
+	}
+	if binary.BigEndian.Uint32(set[10:14]) != uint32(len("hello ✓")) || string(set[14:]) != "hello ✓" {
+		t.Fatalf("unexpected clipboard payload: %q", set[14:])
+	}
+	start, err := EncodeStartApp("com.zhiliaoapp.musically")
+	if err != nil || start[0] != 16 || int(start[1]) != len("com.zhiliaoapp.musically") || string(start[2:]) != "com.zhiliaoapp.musically" {
+		t.Fatalf("EncodeStartApp = %x, %v", start, err)
+	}
+
+	// Audio handshake + raw PCM package.
+	codec, err := ReadAudioHandshake(bytes.NewReader([]byte{0x00, 'r', 'a', 'w'}))
+	if err != nil || codec != AudioCodecRaw {
+		t.Fatalf("ReadAudioHandshake = %x, %v", codec, err)
+	}
+	payload := []byte{0x01, 0x00, 0x02, 0x00}
+	hdr := make([]byte, 12)
+	hdr[7] = 0x40 // arbitrary PTS bits (not CONFIG/KEY flags)
+	binary.BigEndian.PutUint32(hdr[8:12], uint32(len(payload)))
+	got, err := ReadAudioPacket(bytes.NewReader(append(hdr, payload...)))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("ReadAudioPacket = %x, %v", got, err)
+	}
+
+	audioFrame := EncodeWSAudioFrame(payload)
+	if audioFrame[0] != WSKindAudio || !bytes.Equal(audioFrame[1:], payload) {
+		t.Fatalf("EncodeWSAudioFrame = %x", audioFrame)
+	}
+	clipFrame := EncodeWSClipboardFrame("abc")
+	if clipFrame[0] != WSKindClipboard || string(clipFrame[1:]) != "abc" {
+		t.Fatalf("EncodeWSClipboardFrame = %x", clipFrame)
+	}
+}

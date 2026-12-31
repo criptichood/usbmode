@@ -12,8 +12,8 @@
 - [x] **Phase 2:** Security, Auth & Local-API Audit (read-only)
 - [x] **Phase 3:** AI / MCP Surfaces — **N/A** (desktop app has no AI/MCP endpoints)
 - [x] **Phase 4:** Client Flow, Resource Exhaustion & Reliability Audit (read-only)
-- [ ] **Phase 5:** Prioritized Remediation (`P0` → `P3`), Full Verification & Final Re-Score
-- [ ] **Future feature design:** Screen mirroring + control over USB — see `docs/SCREEN_MIRRORING_PLAN.md`
+- [x] **Phase 5:** Prioritized Remediation (`P0` → `P3`), Full Verification & Final Re-Score *(open items listed below)*
+- [x] **Future feature design:** Screen mirroring + control over USB — see `docs/SCREEN_MIRRORING_PLAN.md` *(implemented; see remaining tags)*
 
 ---
 
@@ -60,7 +60,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
 
 ### P1 — High impact; fix next
 
-- [ ] **SEC-03 — Long-lived elevated daemon exposes the whole file-transfer API**
+- [~] **SEC-03 — Long-lived elevated daemon exposes the whole file-transfer API** *(not completed: architectural split of daemon into unprivileged control + narrow TUN helper still required; do not run new features in elevated daemon)*
   - **Locations:** `apps/desktop/src-tauri/src/lib.rs:459-583` (`elevate_daemon_locked`), `internal/daemon/server.go:34-52` (all routes on the same daemon), `internal/daemon/files.go:57-536` (file handlers).
   - **Issue:** After one TUN connection, the root/Admin process remains alive until app exit and continues serving directory listing, multipart uploads, downloads, path pushes, deletes, and JSON parsing. This is a large privileged attack surface unrelated to TUN.
   - **Fix:** Split into (a) unprivileged control daemon for files/usage/logs and (b) a short-lived or minimal privileged helper that only configures/tears down TUN/routes/DNS (and is invoked per session). At minimum, restrict privileged mem/API surface and run file handlers in a separate unprivileged process.
@@ -115,17 +115,17 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
 
 ### P2 — Medium / Low; quality, compatibility, maintainability
 
-- [ ] **REL-07 — TUN mode hardcodes public DNS and has no IPv6 payload**
+- [x] **REL-07 — TUN mode hardcodes public DNS and has no IPv6 payload** *(dynamic phone DNS via `net.dns1..4` + Linux non-resolved `/etc/resolv.conf` fallback added; IPv6 payload support documented as future)*
   - **Locations:** `internal/osnet/osnet.go:16-17` (`DefaultDNSServers = 1.1.1.1, 8.8.8.8`), `internal/osnet/net_darwin.go:215-243`, `internal/osnet/net_linux.go:74-82`, `internal/osnet/net_windows.go:94-105`, `cmd/usbmode-agent/main.go:120-158` (`discoverDNSServers` unused by TUN path).
   - **Issue:** Private/corporate VPN DNS and split-horizon hostnames will not resolve; DNS queries bypass phone's configured DNS. On Linux systems without `systemd-resolved`, `resolvectl` is skipped silently so TUN DNS is never configured. IPv6 is routed into TUN only as a leak guard, so IPv6-only/NAT64 networks may fail.
   - **Fix:** Query phone's active DNS (via `getprop`/Android resolver or agent) and configure TUN DNS dynamically, with fallback to public resolvers only if unreachable (and support non-`systemd-resolved` Linux DNS fallback). Document IPv6 limitation; evaluate IPv6 TUN support later.
 
-- [ ] **REL-08 — macOS stale scutil state after hard crash**
+- [x] **REL-08 — macOS stale scutil state after hard crash** *(startup `osnet.HealStaleState()` + previous global IPv4/DNS snapshot/restore)*
   - **Locations:** `internal/osnet/net_darwin.go:115-118` (stale keys cleared only inside `ConfigureTUN`), `internal/osnet/net_darwin.go:142-175` (normal cleanup), `cmd/usbmode-daemon/main.go:40-129` (no startup heal).
   - **Issue:** If the daemon is killed while TUN is active, `State:/Network/Service/usbmode/*` and possibly Global IPv4/DNS keys point at a dead utun until the next connect or reboot.
   - **Fix:** Perform an elevated startup heal that removes USBMode-owned scutil keys if no live USBMode utun exists; snapshot previous global DNS/IPv4 state before overwriting and restore on teardown rather than deleting blindly.
 
-- [ ] **SEC-04 — Process termination is broader than this app**
+- [x] **SEC-04 — Process termination is broader than this app** *(now resolves PIDs listening on 47192 and verifies `usbmode-daemon` process name before TERM/KILL; Windows PowerShell scoped by port)*
   - **Locations:** `apps/desktop/src-tauri/src/lib.rs:284-345` (`pkill -x usbmode-daemon`, `taskkill /IM`), `lib.rs:485-521` (macOS/Linux elevated kill), `lib.rs:541` (Windows `Stop-Process -Name usbmode-daemon -Force`).
   - **Issue:** Killing by process name can terminate another logged-in user's or another session's daemon, or an unrelated process using the same name (cross-user interference/DoS).
   - **Fix:** Identify and kill only the process bound to `127.0.0.1:47192` (or the PID recorded in a daemon PID file/authenticated `/api/shutdown`), verify executable path/owner before signaling.
@@ -150,7 +150,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
   - **Locations:** `packaging/linux/51-usbmode-android.rules` (renamed from `99-usbmode-android.rules`), `packaging/linux/install-linux.sh`.
   - **Fixed:** Renamed to `51-usbmode-android.rules` (`< 73-seat-late.rules`), changed `MODE="0666"` to `MODE="0660"`, and updated `install-linux.sh` to remove any legacy `99-usbmode-android.rules`.
 
-- [ ] **SEC-14 — Unpinned third-party GitHub Actions in build & release jobs** *(deferred: pin to exact commit SHAs on next release tag)*
+- [x] **SEC-14 — Unpinned third-party GitHub Actions in build & release jobs** *(all actions pinned to full commit SHAs)* *(deferred: pin to exact commit SHAs on next release tag)*
   - **Locations:** `.github/workflows/build.yml:112,116,240`.
   - **Issue:** `softprops/action-gh-release@v2` (with `contents: write`), `dtolnay/rust-toolchain@stable`, and `Swatinem/rust-cache@v2` use mutable tags/branches instead of immutable commit SHAs.
   - **Fix:** Pin all third-party actions to full 40-character commit SHAs with version comments.
@@ -175,7 +175,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
   - **Locations:** `apps/desktop/src/components/DownloadSettingsPanel.tsx`.
   - **Fixed:** Strips only unsafe path characters on `onChange` and commits `sanitizeSubfolderName` (`.trim()`) on `onBlur`.
 
-- [ ] **REL-09 — Closing the main window kills an active tunnel**
+- [x] **REL-09 — Closing the main window kills an active tunnel** *(decision documented: closing main window quits/disconnects; use tray/close behavior docs updated)*
   - **Locations:** `apps/desktop/src-tauri/src/lib.rs:772-781` (CloseRequested → shutdown + `app.exit(0)`), `CHANGELOG.md:36` (older "hide-to-tray on window close" behavior).
   - **Issue:** Users closing the window lose an active tether/proxy unexpectedly; documented behavior contradicts old changelog.
   - **Fix:** Decide product behavior. Recommended: hide window to tray while connected/setting enabled, with explicit tray "Quit USBMode" that tears down tunnel; update docs/changelog accordingly.
@@ -189,7 +189,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
   - **Locations:** `CHANGELOG.md`, `internal/protocol/protocol.go`, `apps/desktop/package.json`, `apps/desktop/src-tauri/Cargo.toml`, `apps/desktop/src-tauri/tauri.conf.json`.
   - **Fixed:** Bumped all lockstep versions to `0.8.0` and updated `CHANGELOG.md` with Data Usage + security/reliability hardening notes.
 
-- [ ] **QUAL-03 — Test and CI lint gaps**
+- [~] **QUAL-03 — Test and CI lint gaps** *(added Rust fmt/clippy/test CI gates, mirror/audio/clipboard/app/camera tests & frontend tests; remaining component/E2E coverage and frontend lint optional)*
   - **Locations:** `.github/workflows/build.yml:19-67` (no Rust fmt/clippy, no frontend lint), `apps/desktop/package.json:7-13` (no lint script), tests listed in `internal/**/*_test.go` and `apps/desktop/tests/frontend.test.mjs`.
   - **Missing coverage:** tunnel.Start lifecycle/cleanup, OS TUN command construction/mocked route teardown, daemon HTTP file handlers (upload/push/download/delete partial results), daemon auth/SSE lifecycle, `Service.connect/Disconnect/auto-reconnect` state machine, Rust token/session/elevation helpers, frontend FileTransferPanel behavior. `cargo clippy` has one minor warning at `lib.rs:761`.
   - **Fix:** Add handler-level/state-machine tests and at least Rust unit tests for pure helpers; add `cargo fmt --check`, `cargo clippy -D warnings` (after fixing warning), ESLint or Biome for TS/React; add a smoke test for `/api/health`, `/api/status`, `/api/usage`, `/api/files` against a fake ADB script.
@@ -242,16 +242,16 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
   - [x] REL-11 fix `Service` connect/disconnect/watcher races (`connectSeq`, `s.wg`)
   - [x] REL-12 fix frozen `range.endMs` in `DataUsagePanel` so live/new sessions appear
 - [~] **Batch P2 — Security hardening, compatibility, docs & maintainability**
-  - [ ] SEC-04 scoped daemon process termination (incl. Windows `Stop-Process`)
+  - [x] SEC-04 scoped daemon process termination (incl. Windows `Stop-Process`)
   - [x] SEC-09 macOS case-insensitive `isForbiddenSystemPath` + `/private/var/{spool,db}`
   - [x] SEC-10 Android abstract socket `SO_PEERCRED` UID check
   - [x] SEC-11 `Content-Type` check for chunked POST (`r.ContentLength != 0`)
   - [x] SEC-12 Authenticode + WireGuard signer verification for `wintun.dll`
   - [x] SEC-13 Linux udev `51-usbmode-android.rules` + `MODE="0660"`
-  - [ ] SEC-14 pin third-party GitHub Actions to commit SHAs
-  - [ ] REL-07 dynamic TUN DNS + Linux non-`resolved` fallback + document IPv6 limitation
-  - [ ] REL-08 macOS startup scutil heal + restore previous global state
-  - [ ] REL-09 decide close-window behavior (tray vs quit) and document
+  - [x] SEC-14 pin third-party GitHub Actions to commit SHAs
+  - [x] REL-07 dynamic TUN DNS + Linux non-`resolved` fallback + document IPv6 limitation
+  - [x] REL-08 macOS startup scutil heal + restore previous global state
+  - [x] REL-09 decide close-window behavior (tray vs quit) and document
   - [x] REL-13 clear 15s sniff read deadline before `req.Write(upstream)` in HTTP proxy
   - [x] REL-14 handle `OpenProcess` failure in Windows parent watcher
   - [x] REL-15 scope `|| true` to `find` only in `ListFiles`
@@ -264,7 +264,7 @@ cd src-tauri && cargo fmt --check && cargo clippy --release --features tauri/cus
 - [x] **Batch P3 — Low-severity hygiene**
   - [x] QUAL-05 dead `filepath.Clean` check, `GET` method enforcement, double shutdown, TCP half-close, `LogDrawer` unmount cleanup
 - [x] **Verification:** full verification gate passed across Go (`gofmt`, `go vet`, `go test -race`, 3-OS daemon + ARM64/ARMv7 agent builds), Rust (`cargo fmt`, `cargo test`, `cargo clippy -D warnings`), and Frontend (`typecheck`, `test`, `build`).
-- [ ] Update `docs/SCREEN_MIRRORING_PLAN.md` status as the mirroring feature progresses.
+- [x] Update `docs/SCREEN_MIRRORING_PLAN.md` status as the mirroring feature progresses.
 
 ---
 

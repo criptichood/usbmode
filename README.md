@@ -56,6 +56,7 @@ After trusting your computer once, USBMode connects automatically even while you
 * **System-wide Virtual Network Card:** Works even with Wi-Fi completely turned off, routing browsers, terminals, Git, VS Code, and desktop apps automatically with IPv6 leak protection.
 * **Proxy Only fallback:** Optional local SOCKS5 and HTTP proxy (`127.0.0.1:1080`) with zero administrator prompts.
 * **Live speed monitor & auto-reconnect:** Real-time download/upload graph, menu bar speed readout, and automatic recovery if the USB cable is replugged.
+* **Window behavior:** closing the main window disconnects the tunnel and quits USBMode; use the tray/menu-bar icon to hide the window while staying connected.
 
 ### Android Screen Mirror & Remote Control
 * **Dedicated Curved Pop-Out Window:** Mirrors your real Android screen over USB using hardware-accelerated H.264 decoding (WebCodecs) in an aspect-locked curved phone bezel with a detached, collapsible floating control rail — so you can freely switch to Tether, Files, or Usage in the main window.

@@ -32,6 +32,12 @@ import {
   mapCanvasPointerToDevice,
   parseMirrorWSFrame,
 } from '../src/mirrorCodec.ts';
+import {
+  clampMirrorPan,
+  computeFitSize,
+  oneToOneMirrorZoom,
+  zoomMirrorAtPoint,
+} from '../src/mirrorView.ts';
 
 function installMockLocalStorage() {
   const store = new Map();
@@ -348,6 +354,25 @@ describe('mirrorApi binary framing & coordinate mapping', () => {
     assert.equal(p3?.kind, 3);
     assert.equal(p3?.ptsUs, 42000);
     assert.deepEqual(Array.from(p3?.data ?? []), [0xaa, 0xbb, 0xcc]);
+
+    const audio = new ArrayBuffer(5);
+    const av = new DataView(audio);
+    av.setUint8(0, 5);
+    av.setUint8(1, 0x10);
+    av.setUint8(2, 0x20);
+    av.setUint8(3, 0x30);
+    av.setUint8(4, 0x40);
+    const p5 = parseMirrorWSFrame(audio);
+    assert.equal(p5?.kind, 5);
+    assert.deepEqual(Array.from(p5?.data ?? []), [0x10, 0x20, 0x30, 0x40]);
+
+    const clip = new TextEncoder().encode('hi!');
+    const clipBuf = new Uint8Array(1 + clip.length);
+    clipBuf[0] = 6;
+    clipBuf.set(clip, 1);
+    const p6 = parseMirrorWSFrame(clipBuf.buffer);
+    assert.equal(p6?.kind, 6);
+    assert.equal(new TextDecoder().decode(p6?.data), 'hi!');
   });
 
   it('extracts avc1 codec string from Annex-B SPS NAL unit', () => {
@@ -361,5 +386,67 @@ describe('mirrorApi binary framing & coordinate mapping', () => {
     assert.deepEqual(mapCanvasPointerToDevice(280, 450, rect, 1080, 2400), { x: 540, y: 1200 });
     assert.deepEqual(mapCanvasPointerToDevice(0, 0, rect, 1080, 2400), { x: 0, y: 0 });
     assert.deepEqual(mapCanvasPointerToDevice(999, 9999, rect, 1080, 2400), { x: 1079, y: 2399 });
+  });
+});
+
+describe('mirror view zoom/pan math', () => {
+  it('fits a portrait phone into a viewport preserving aspect ratio', () => {
+    assert.deepEqual(computeFitSize({ w: 360, h: 800 }, { w: 1080, h: 2400 }), { w: 360, h: 800 });
+    assert.deepEqual(computeFitSize({ w: 1000, h: 700 }, { w: 1080, h: 2400 }), {
+      w: 315,
+      h: 700,
+    });
+    assert.deepEqual(computeFitSize({ w: 0, h: 700 }, { w: 1080, h: 2400 }), { w: 0, h: 0 });
+  });
+
+  it('clamps zoom and keeps the zoomed canvas from being panned off-screen', () => {
+    const viewport = { w: 360, h: 800 };
+    const source = { w: 1080, h: 2400 };
+    const zoomed = zoomMirrorAtPoint({
+      zoom: 1,
+      pan: { x: 0, y: 0 },
+      factor: 2,
+      point: { x: 180, y: 400 },
+      viewport,
+      source,
+    });
+    assert.equal(zoomed.zoom, 2);
+    assert.deepEqual(zoomed.pan, { x: 0, y: 0 });
+    assert.deepEqual(clampMirrorPan({ x: 999, y: -999 }, { w: 720, h: 1600 }, viewport), {
+      x: 180,
+      y: -400,
+    });
+    const min = zoomMirrorAtPoint({
+      zoom: 2,
+      pan: { x: 100, y: 0 },
+      factor: 0.1,
+      point: { x: 10, y: 10 },
+      viewport,
+      source,
+    });
+    assert.equal(min.zoom, 1);
+    assert.deepEqual(min.pan, { x: 0, y: 0 });
+  });
+
+  it('keeps the point under the cursor fixed while zooming and computes 1:1 zoom', () => {
+    const viewport = { w: 360, h: 800 };
+    const source = { w: 1080, h: 2400 };
+    const before = zoomMirrorAtPoint({
+      zoom: 1,
+      pan: { x: 0, y: 0 },
+      factor: 2,
+      point: { x: 270, y: 400 },
+      viewport,
+      source,
+    });
+    // Right-of-center cursor: content under it stays at the same viewport point after zoom.
+    const fit = computeFitSize(viewport, source);
+    const canvasW = fit.w * before.zoom;
+    const left = (viewport.w - canvasW) / 2 + before.pan.x;
+    const nx = (270 - left) / canvasW;
+    assert.ok(Math.abs(nx - 0.75) < 1e-9);
+    // Native 1080px stream on a 2x Retina display needs 150% zoom over a 360px fit width.
+    assert.equal(oneToOneMirrorZoom(viewport, source, 2), 1.5);
+    assert.equal(oneToOneMirrorZoom(viewport, source, 1), 3);
   });
 });

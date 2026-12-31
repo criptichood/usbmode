@@ -65,6 +65,9 @@ func NewServer(addr string, mgr *Manager, authToken string, onShutdown func()) *
 	mux.HandleFunc("/api/mirror/open-url", s.handleOpenURL)
 	mux.HandleFunc("/api/mirror/keyboard-mode", s.handleKeyboardMode)
 	mux.HandleFunc("/api/mirror/reverse", s.handleReverse)
+	mux.HandleFunc("/api/mirror/apps", s.handleApps)
+	mux.HandleFunc("/api/mirror/apps/launch", s.handleLaunchApp)
+	mux.HandleFunc("/api/mirror/cameras", s.handleCameras)
 	mux.HandleFunc("/api/mirror/shutdown", s.handleShutdown)
 	mux.HandleFunc("/ws/mirror", s.handleWS)
 
@@ -439,6 +442,53 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	apps, err := s.mgr.ListApps(r.Context(), r.URL.Query().Get("serial"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"apps": apps})
+}
+
+func (s *Server) handleLaunchApp(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	var req struct {
+		Serial  string `json:"serial"`
+		Package string `json:"package"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	if err := s.mgr.LaunchApp(r.Context(), req.Serial, req.Package); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleCameras(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	cams, err := s.mgr.ListCameras(r.Context(), r.URL.Query().Get("serial"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cameras": cams})
+}
+
 type wsControlRequest struct {
 	Type         string  `json:"type"`
 	Action       byte    `json:"action"`
@@ -458,6 +508,11 @@ type wsControlRequest struct {
 	Text         string  `json:"text"`
 	Path         string  `json:"path"`
 	On           bool    `json:"on"`
+	PointerID    int64   `json:"pointer_id"`
+	Sequence     uint64  `json:"sequence"`
+	Paste        bool    `json:"paste"`
+	CopyKey      byte    `json:"copy_key"`
+	Package      string  `json:"package"`
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -476,7 +531,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer ws.Close()
 
-	frameCh, unsub := s.mgr.SubscribeFrames()
+	frameCh, audioCh, unsub := s.mgr.SubscribeFrames()
 	defer unsub()
 
 	done := make(chan struct{})
@@ -507,6 +562,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err := ws.WriteBinary(frame); err != nil {
+				return
+			}
+		case audio, ok := <-audioCh:
+			if !ok {
+				return
+			}
+			if err := ws.WriteBinary(audio); err != nil {
 				return
 			}
 		}
@@ -555,11 +617,15 @@ func (s *Server) dispatchControl(ctrl wsControlRequest) {
 		if ctrl.Action != mirrorproto.ActionUp && pressure == 0 {
 			pressure = 1.0
 		}
-		// Use PointerIDGenericFinger (-2) with buttons=0 so Android injects real touchscreen
-		// finger events (tap, drag-scroll, swipe, pull-to-refresh) across all apps & OEMs.
+		// Use PointerIDGenericFinger (-2) for primary pointers and unique negative IDs for
+		// additional simultaneous fingers (multi-touch / pinch); buttons=0 injects real touchscreen events.
+		pointerID := mirrorproto.PointerIDGenericFinger
+		if ctrl.PointerID < -1 {
+			pointerID = ctrl.PointerID
+		}
 		msg = mirrorproto.EncodeTouch(
 			ctrl.Action,
-			mirrorproto.PointerIDGenericFinger,
+			pointerID,
 			x,
 			y,
 			w16,
@@ -594,6 +660,12 @@ func (s *Server) dispatchControl(ctrl wsControlRequest) {
 		msg = mirrorproto.EncodeSetDisplayPower(ctrl.On)
 	case "scan_file":
 		msg, err = mirrorproto.EncodeScanFile(ctrl.Path)
+	case "clipboard_set":
+		msg, err = mirrorproto.EncodeSetClipboard(ctrl.Sequence, ctrl.Text, ctrl.Paste)
+	case "clipboard_get":
+		msg = mirrorproto.EncodeGetClipboard(ctrl.CopyKey)
+	case "start_app":
+		msg, err = mirrorproto.EncodeStartApp(ctrl.Package)
 	default:
 		return
 	}
