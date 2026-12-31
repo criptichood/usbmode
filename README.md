@@ -11,7 +11,7 @@
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-blue?style=flat-square)](https://github.com/criptichood/usbmode/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
-[**Download Latest Release**](https://github.com/criptichood/usbmode/releases/latest) · [Quick Start](#quick-start) · [Features](#features) · [Build from Source](#build-from-source) · [License](#license)
+[**Download Latest Release**](https://github.com/criptichood/usbmode/releases/latest) · [Quick Start](#quick-start) · [Screenshots](#screenshots) · [Features](#features) · [Build from Source](#build-from-source) · [License](#license)
 
 </div>
 
@@ -24,6 +24,25 @@
 3. **Copy files and folders over USB** between Android and your computer (especially helpful on macOS, where native Android USB file transfer is missing).
 
 You do **not** need to install PdaNet+ or any third-party app on your Android phone.
+
+---
+
+## Screenshots
+
+| Tether & VPN | Phone Camera Studio |
+| :---: | :---: |
+| <a href="docs/assets/screenshots/tether.png"><img src="docs/assets/screenshots/tether.png" alt="USBMode Tether and VPN dashboard" width="380" /></a> | <a href="docs/assets/screenshots/camera-studio.png"><img src="docs/assets/screenshots/camera-studio.png" alt="USBMode Phone Camera Studio" width="380" /></a> |
+| **Tether & VPN** — connect over USB, monitor live speed, auto-reconnect | **Camera Studio** — live preview, JPEG photos, MP4 video with phone audio |
+
+| File Transfer | Data Usage |
+| :---: | :---: |
+| <a href="docs/assets/screenshots/file-transfer.png"><img src="docs/assets/screenshots/file-transfer.png" alt="USBMode File Transfer" width="380" /></a> | <a href="docs/assets/screenshots/data-usage.png"><img src="docs/assets/screenshots/data-usage.png" alt="USBMode Data Usage" width="380" /></a> |
+| **File Transfer** — browse phone storage, download, upload, and drag-drop | **Data Usage** — local session history, totals, and per-device stats |
+
+| Mirror & Remote Control | Live Screen Mirror |
+| :---: | :---: |
+| <a href="docs/assets/screenshots/mirror-panel.png"><img src="docs/assets/screenshots/mirror-panel.png" alt="USBMode Mirror workspace" width="380" /></a> | <a href="docs/assets/screenshots/mirror-window.png"><img src="docs/assets/screenshots/mirror-window.png" alt="USBMode live phone screen mirror window" width="300" /></a> |
+| **Mirror workspace** — start mirroring, settings, dev tools, screenshots | **Live screen mirror** — pop-out phone window with touch, keyboard, and control rail |
 
 ---
 
