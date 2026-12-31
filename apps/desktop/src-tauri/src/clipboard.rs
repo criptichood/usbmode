@@ -1,7 +1,11 @@
 #[cfg(target_os = "windows")]
 use std::fs;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::Write;
-use std::process::{Command, Stdio};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+use std::process::Command;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Stdio;
 
 #[cfg(target_os = "windows")]
 use crate::{encode_powershell_utf16le_base64, escape_ps_single_quoted};

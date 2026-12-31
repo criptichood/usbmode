@@ -149,9 +149,11 @@ jobs:
       - name: Run Go race tests on this platform
         run: go test -race ./internal/...
 
-      - name: Install desktop frontend dependencies
+      - name: Install desktop frontend dependencies & build frontend
         working-directory: apps/desktop
-        run: npm ci
+        run: |
+          npm ci
+          npm run build
 
       - name: Rust format, clippy & unit tests
         working-directory: apps/desktop/src-tauri

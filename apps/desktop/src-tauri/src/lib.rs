@@ -1494,6 +1494,7 @@ fn open_local_folder(path: String) -> Result<(), String> {
 fn reveal_in_finder(path: String) -> Result<(), String> {
     let canonical = fs::canonicalize(path.trim())
         .map_err(|_| "File or folder does not exist on this computer.".to_string())?;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let canon_str = canonical.to_string_lossy().to_string();
 
     #[cfg(target_os = "macos")]
