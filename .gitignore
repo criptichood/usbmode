@@ -3,6 +3,10 @@ bin/
 dist/
 internal/agentbin/bin/usbmode-agent-*
 
+# Keep the pinned, SHA-256-verified scrcpy-server asset committed for go:embed
+!internal/mirrorbin/bin/
+!internal/mirrorbin/bin/scrcpy-server-v5.2
+
 # OS & Editor files
 .DS_Store
 *.swp
