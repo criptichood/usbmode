@@ -1226,7 +1226,7 @@ pub(crate) fn escape_ps_single_quoted(s: &str) -> Result<String, String> {
     Ok(s.replace(['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'], "''"))
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[allow(dead_code)]
 fn build_windows_elevate_ps_command(
     bin: &str,
     addr: &str,
